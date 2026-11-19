@@ -42,6 +42,7 @@ VAULT_MODELS = [
 ]
 
 _KEY_INDEX = 0
+_MODEL_COOLDOWN_UNTIL = {}
 _FAILED_FILE_IDS_THIS_PROCESS = set()
 
 
@@ -785,7 +786,14 @@ def call_gemini_with_rotation(
         parts.append({"inlineData": {"mimeType": inline_mime, "data": b64_data}})
     parts.append({"text": prompt})
 
-    for model in VAULT_MODELS:
+    now_ts = time.time()
+    active_models = [m for m in VAULT_MODELS if now_ts >= _MODEL_COOLDOWN_UNTIL.get(m, 0)]
+    if not active_models:
+        _MODEL_COOLDOWN_UNTIL.clear()
+        active_models = list(VAULT_MODELS)
+
+    for model in active_models:
+        rate_limit_hits = 0
         for attempt in range(len(keys)):
             key = keys[(_KEY_INDEX + attempt) % len(keys)]
             url = (
@@ -818,10 +826,14 @@ def call_gemini_with_rotation(
             except urllib.error.HTTPError as e:
                 print(f"[WARN] Gemini key#{attempt+1} model {model} HTTP {e.code}: {e}")
                 if e.code in (429, 503):
-                    time.sleep(0.5)
+                    rate_limit_hits += 1
+                    time.sleep(0.3)
                     continue
             except Exception as e:
                 print(f"[WARN] Gemini key#{attempt+1} model {model} error: {e}")
+        if rate_limit_hits >= len(keys):
+            _MODEL_COOLDOWN_UNTIL[model] = time.time() + 180
+            print(f"[INFO] Vault cooling down rate-limited model {model} for 180s.")
     return None, None
 
 

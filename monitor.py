@@ -1200,7 +1200,11 @@ def fetch_biocentury_rss_events(portfolio, processed_ids, max_age_hours=28):
         try:
             req = urllib.request.Request(
                 feed["rss_url"],
-                headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"},
+                headers={
+                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+                    "Accept": "application/rss+xml, application/xml, text/xml, */*;q=0.8",
+                    "Accept-Language": "en-US,en;q=0.9",
+                },
             )
             with urllib.request.urlopen(req, timeout=15) as resp:
                 xml_bytes = resp.read()
@@ -1517,6 +1521,7 @@ def fetch_gmail_imap_events(config, portfolio, processed_ids, max_age_hours=24):
 
 
 _GEMINI_KEY_IDX = 0
+_MODEL_COOLDOWN_UNTIL = {}
 
 
 def parse_api_keys(raw_key_str):
@@ -1535,8 +1540,15 @@ def call_gemini(api_key, prompt, expect_json=False, use_search=False, deep_think
     keys = parse_api_keys(api_key) if isinstance(api_key, str) else list(api_key)
     if not keys:
         return None, None
-    model_list = models or (GEMINI_TRIAGE_MODELS if expect_json else GEMINI_DEEP_MODELS)
-    for model in model_list:
+    model_list = list(models or (GEMINI_TRIAGE_MODELS if expect_json else GEMINI_DEEP_MODELS))
+    now_ts = time.time()
+    active_models = [m for m in model_list if now_ts >= _MODEL_COOLDOWN_UNTIL.get(m, 0)]
+    if not active_models:
+        _MODEL_COOLDOWN_UNTIL.clear()
+        active_models = model_list
+
+    for model in active_models:
+        rate_limit_hits = 0
         for attempt in range(len(keys)):
             cur_key = keys[(_GEMINI_KEY_IDX + attempt) % len(keys)]
             url = (
@@ -1576,10 +1588,14 @@ def call_gemini(api_key, prompt, expect_json=False, use_search=False, deep_think
             except urllib.error.HTTPError as e:
                 print(f"[WARN] Gemini key#{attempt+1} model {model} HTTP {e.code}: {e}")
                 if e.code in (429, 503):
-                    time.sleep(1.5)
+                    rate_limit_hits += 1
+                    time.sleep(0.5)
                     continue
             except Exception as e:
                 print(f"[WARN] Gemini key#{attempt+1} model {model} error: {e}")
+        if rate_limit_hits >= len(keys):
+            _MODEL_COOLDOWN_UNTIL[model] = time.time() + 180
+            print(f"[INFO] Cooling down rate-limited model {model} for 180s to avoid repeated 429/503 retries.")
     return None, None
 
 
