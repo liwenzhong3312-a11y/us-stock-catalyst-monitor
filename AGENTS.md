@@ -53,4 +53,9 @@
   - 自动基于美国纽约时间（`America/New_York`，自动切换 3 月夏令时 `EDT UTC-4` 与 11 月冬令时 `EST UTC-5`）分档运行：
     1. **🔥 大盘前黄金窗口（美东工作日 `03:30 AM – 09:45 AM ET`）与盘后黄金窗口（美东工作日 `15:55 PM – 19:00 PM ET`）**：开启 **60 秒级高频常驻轮询 + 14 分钟自动无缝接力（`workflow_dispatch`）**，秒级捕捉欧洲早盘/医学大会、美股盘前临床数据/8-K、盘后财报 10-Q/10-K、定增融资与 Form 4。
     2. **⚡ 盘中与夜间/周末非高峰时段**：由 `*/15 * * * *` Cron 定时唤醒，仅执行 **1 次快速全量扫描 + 云盘待译 PDF 翻译**，处理完毕后 **10 秒内直接干净退出**（不挂机空转、不死循环刷已关门的 SEC），兼顾 0 遗漏与极高效率。
-- **代码修改同步规范**：每次修改 `monitor.py`、`vault_sync.py` 或 `.github/workflows/monitor.yml` 后，必须执行 `git commit` 与 `git push origin main`，确保 GitHub 云端服务器立即运行最新代码。
+- **代码修改同步规范**：每次修改 `monitor.py`、`vault_sync.py`、`desk_bridge.py` 或 `.github/workflows/monitor.yml` 后，必须执行 `git commit` 与 `git push origin main`，确保 GitHub 云端服务器立即运行最新代码。
+
+### (4) 与《生科标的研究台》的云端桥接 (`desk_bridge.py` -> Firestore `biotech-desk-neo664`)
+- 通过 `FIREBASE_OAUTH_JSON` Secret 在独立异常隔离块与短超时（4–8s）保护下，严格执行「**先推微信、后走桥接**」：
+  1. 微信深度解读前拉取研究台预设 `Beat/Meet/Miss` 标尺与共享基准库作为对比上下文；
+  2. 微信推送与 Sheet 归档完成后，增量写入研究台 `alerts` / `events` / `media`，重大变动及云盘新译文献一律生成 `proposals` 待审核提案（不覆盖本人字段），并支持 `WVE` 等竞品向 `ARWR` 自动联动告警。

@@ -2227,13 +2227,24 @@ def process_single_event(ev, config, access_token, vault_knowledge, processed_id
         stock_vault_notes = list(vault_knowledge.get(stock["ticker"], []))
         if stock["ticker"] == "MANE" and "ABSI" in vault_knowledge:
             stock_vault_notes.extend(vault_knowledge["ABSI"])
+        desk_ruler_txt = ""
+        try:
+            import desk_bridge
+            desk_ruler_txt = desk_bridge.get_desk_ruler_context(stock["ticker"])
+            if desk_ruler_txt:
+                stock_vault_notes.append(desk_ruler_txt)
+        except Exception:
+            pass
         res_deep, used_m = gemini_deep_analysis(
             ev, facts, api_key, vault_notes=stock_vault_notes
         )
         if res_deep and "深度解读暂不可用" not in res_deep and len(res_deep.strip()) >= 50:
             deep_text = res_deep.strip()
             deep_model_label = used_m
-            vault_badge = " + 投研库内外口径比对" if stock_vault_notes else ""
+            if desk_ruler_txt:
+                vault_badge = " + 研究台标尺与投研库比对"
+            else:
+                vault_badge = " + 投研库内外口径比对" if stock_vault_notes else ""
 
     # 构建统一单条推送（深色/浅色模式 100% 自适应高对比度排版，绝不硬编码黑底黑字或白底白字）
     has_deep = bool(deep_text)
@@ -2319,6 +2330,17 @@ def process_single_event(ev, config, access_token, vault_knowledge, processed_id
     processed_ids.add(ev["id"])
     if processed_titles is not None and norm_title:
         processed_titles.add(norm_title)
+    try:
+        import desk_bridge
+        desk_bridge.sync_event_to_desk(
+            ev,
+            facts,
+            deep_text=deep_text,
+            call_gemini_fn=call_gemini,
+            api_key=api_key,
+        )
+    except Exception as dbe:
+        print(f"[WARN] Desk bridge skipped: {dbe}")
 
 
 def _us_eastern_now(now_utc=None):

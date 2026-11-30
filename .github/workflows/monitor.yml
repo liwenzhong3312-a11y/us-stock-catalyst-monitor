@@ -31,6 +31,8 @@ jobs:
         continue-on-error: true
         env:
           GSHEETS_TOKEN_JSON: ${{ secrets.GSHEETS_TOKEN_JSON }}
+          FIREBASE_OAUTH_JSON: ${{ secrets.FIREBASE_OAUTH_JSON }}
+          FIREBASE_PROJECT_ID: 'biotech-desk-neo664'
           SPREADSHEET_ID: '1pIKfEy9UNPs32W5gBFJu3N5doqU-SKCvIBDjX-TMwGQ'
           MONITOR_DURATION_MINUTES: '14'
           SYNC_DRIVE_VAULT: '1'
@@ -41,6 +43,8 @@ jobs:
         if: always()
         env:
           GSHEETS_TOKEN_JSON: ${{ secrets.GSHEETS_TOKEN_JSON }}
+          FIREBASE_OAUTH_JSON: ${{ secrets.FIREBASE_OAUTH_JSON }}
+          FIREBASE_PROJECT_ID: 'biotech-desk-neo664'
           SPREADSHEET_ID: '1pIKfEy9UNPs32W5gBFJu3N5doqU-SKCvIBDjX-TMwGQ'
         run: |
           if [ ! -f /tmp/relay_handled ]; then

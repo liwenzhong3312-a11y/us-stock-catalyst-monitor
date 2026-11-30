@@ -1907,6 +1907,22 @@ def sync_drive_vault(
                 )
             processed_vault_ids.add(v_id)
             processed_count += 1
+            try:
+                import desk_bridge
+                desk_bridge.sync_vault_doc_to_desk(
+                    ticker,
+                    role_label,
+                    fname,
+                    summary,
+                    bilingual_md,
+                    pdf_link,
+                    fmeta.get("webViewLink", ""),
+                    api_keys,
+                    call_gemini_with_rotation,
+                    deadline=deadline,
+                )
+            except Exception as dbe:
+                print(f"[WARN] Desk vault bridge skipped: {dbe}")
         except Exception as e:
             _FAILED_FILE_IDS_THIS_PROCESS.add(fmeta["id"])
             print(f"[WARN] Vault file process failed for {fname}: {e}")
