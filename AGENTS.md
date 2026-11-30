@@ -33,7 +33,10 @@
 - **个股催化剂主动检索 + 邮箱联动**：
   1. **SEC EDGAR 官方监管库 (`fetch_sec_edgar_events`)**：每 60 秒按 `Ticker -> CIK` 直连美国证监会抓 `8-K`、`10-K`、`10-Q`、`Form 4` 等申报文件（仅靠 `Ticker` 即可 100% 精准锁定）。
   2. **Yahoo Finance 个股聚合新闻流 (`fetch_yahoo_direct_news`)**：每 60 秒抓取各大公关通讯社（GlobeNewswire / BusinessWire / PR Newswire）一手官方新闻稿（微信标题显示为 `【官方】`）及外媒个股分析（微信标题显示为 `【第三方】`），并通过 `is_strict_match_for_stock`（匹配代码、公司名、专属管线药名）做防噪二次校验。
-  3. **深度解读联动 (`score >= 7`)**：自动拉取 `ClinicalTrials.gov` 临床登记底稿 + Google Drive `Vault` 投研库中该股的历史内部承诺与投行预期共识，进行预期差比对。
+  3. **三档推送解读分流（废除固定八股模板）**：
+     - **Tier ① 第三方媒体报道 / 评论**：直接跳过二次解读（0 废话、立省 10–20 秒），只推精准中文标题与完整精译正文；
+     - **Tier ② 官方常规公告**：输出 `💡 要点速判`（≤120 字对口点穴，对照研究台既有排期看有无推迟）；
+     - **Tier ③ 官方核心临床读出 / 监管决定**：拉取 `ClinicalTrials.gov` + 研究台预设 `Beat/Meet/Miss` 标尺与共享基准库，输出 `📊 标尺对照与排雷`（≤180 字，无量化标尺时不输出废话）。
 - **生科行业媒体监控（云端直连官方 RSS + Gmail 邮箱订阅双轨制）**：
   - **云端代码已直接接管（免邮箱订阅）的 5 大官方源 (`fetch_biocentury_rss_events`)**：
     1. `BioCentury` (`biocentury.com/rss/BioCentury.xml`)

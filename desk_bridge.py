@@ -287,9 +287,15 @@ def get_desk_ruler_context(ticker, timeout=4):
                     for row in brows:
                         lines.append(f"  - {row.get('drug','')} ({row.get('tp','') or str(row.get('wk',''))+'周'}): {row.get('val','')} [{row.get('basis','')}] ({row.get('src','')})")
 
+        cats = [c for c in (t_doc.get("catalysts") or []) if c.get("status") != "已发生" and c.get("owner") != "competitor"][:6]
+        if cats:
+            lines.append("• 研究台既有催化剂排期：")
+            for c in cats:
+                lines.append(f"  - 既有排期：{c.get('title','')} ｜ 原定显示时间：{c.get('label') or c.get('date') or '待定'}")
+
         if not lines:
             return ""
-        return "【生科标的研究台 · 预设 Beat/Meet/Miss 判定标尺与同适应症基准】\n" + "\n".join(lines)
+        return "【生科标的研究台 · 预设 Beat/Meet/Miss 判定标尺与既有排期】\n" + "\n".join(lines)
     except Exception:
         return ""
 

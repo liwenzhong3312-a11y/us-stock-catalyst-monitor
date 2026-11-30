@@ -1732,57 +1732,81 @@ def gemini_translate_facts(ev, api_key):
     }
 
 
-def gemini_deep_analysis(ev, facts, api_key, vault_notes=None):
+def _clean_fluff_lines(text):
+    if not text:
+        return ""
+    fluff_pat = re.compile(
+        r"(未包含量化预期|仅为.{0,20}通用.{0,10}指南|原文未披露具体下一|暂无可比底稿|未设量化标尺|尚无预设标尺)"
+    )
+    kept = []
+    for ln in text.splitlines():
+        if fluff_pat.search(ln):
+            continue
+        kept.append(ln)
+    return "\n".join(kept).strip()
+
+
+def gemini_deep_analysis(ev, facts, api_key, vault_notes=None, mode="corporate_brief"):
     """
-    阶段二：基于真实公告原文、ClinicalTrials.gov 官方底稿、以及 Google Drive 投研库（内部 Deck/Transcript 口径 vs 外部投行研报预期共识 vs 自建网站催化剂底稿）的深度解读
+    阶段二：按事件性质分流极简增量点穴（废除固定三段八股模板）：
+    - clinical_reg：核心临床数据读出 / FDA 审批决定（仅输出标尺落档与口径排雷，≤180 字）
+    - corporate_brief：官方常规公告（财报/融资/合作/人事/启动，仅输出 2~3 条对口点穴，≤120 字）
     """
     stock = ev["stock"]
-    ct_context = fetch_clinical_trials_context(stock)
+    filtered_notes = [n for n in (vault_notes or []) if "TransCelerate" not in str(n)]
     vault_block = ""
-    if vault_notes:
-        joined_notes = "\n\n".join(vault_notes[-6:])
+    if filtered_notes:
+        joined_notes = "\n\n".join(filtered_notes[-6:])
         vault_block = f"""
-【Google Drive 投研库已归档的内外口径与网站催化剂底稿（内部官方 Deck/Transcript vs 外部投行预期共识）】：
+【研究台标尺、既有排期与投研库参考底稿】：
 {joined_notes}
 """
-    prompt = f"""请开启深度思考推理，基于以下 {stock['ticker']} ({stock['company']}) 刚刚发布的真实通告内容、ClinicalTrials.gov 官方临床试验注册底稿{ '以及投研库归档的内外口径底稿' if vault_block else '' }，进行客观、深度的生物医药专业拆解。
 
-【ClinicalTrials.gov 官方注册试验底稿】：
+    if mode == "clinical_reg":
+        ct_context = fetch_clinical_trials_context(stock)
+        prompt = f"""你是生物医药投资研究助手。下方微信正文已包含完整中文精译，请**只输出正文未明写的增量速判**，总字数严格控制在 **180 字以内**。
+
+【ClinicalTrials.gov 登记底稿】：
 {ct_context}
 {vault_block}
-【本次通告英文原标题】：{ev['title']}
-【本次通告中文翻译标题】：{facts.get('title_cn')}
-【本次通告原文内容】：
-{ev['body_en']}
+【英文原标题】：{ev['title']}
+【中文标题】：{facts.get('title_cn')}
+【通告原文】：
+{ev['body_en'][:16000]}
 
-⚠️ 严格遵守以下专业分析准则与输出铁律：
-- 严禁寒暄、严禁自称“专家/分析师/经理”，严禁出现“美股、炒股、买入、卖出、加仓、止盈、止损、暴涨、暴跌”等敏感词。
-- 必须严格依据通告原文事实进行分析，原文未披露的数据请明确指出“原文未披露”，绝不臆测。
-- 总字数控制在 350~480 字以内，只输出以下三个模块：
+⚠️ 铁律（违反任何一条均为不合格）：
+1. **严禁**输出三段式大标题（不要写 `### 1.` `### 2.` `### 3.`），**严禁**重复抄写下方译文已写明的数字、**严禁**敏感交易词汇。
+2. 只输出 1～2 条 `• **标签**：内容` 要点：
+   • **标尺落档**：**仅当**上方参考底稿中确实存在该资产/适应症的 `BEAT / MEET / MISS` 门槛、同适应症基准数值或管理层历史定量承诺时，直接给出落档对照结论；**若无直接对应的量化标尺，绝对禁止输出本条（严禁写“底稿未包含量化预期”“暂无可比底稿”等任何解释废话）！**
+   • **口径与排雷**：点破统计学或安全性暗雷（如未扣安慰剂、非 ITT 人群、缺 p 值/HR、特定安全性或停药率信号、标签限制、伴随增发稀释）；若双盲对照口径完整且安全性干净，仅用一句话确认无明显暗雷。"""
+    else:
+        prompt = f"""你是生物医药投资研究助手。下方微信正文已包含完整中文精译，请**只输出最核心的 2～3 条对口增量点穴**，总字数严格控制在 **120 字以内**。
+{vault_block}
+【英文原标题】：{ev['title']}
+【中文标题】：{facts.get('title_cn')}
+【通告原文】：
+{ev['body_en'][:12000]}
 
-### 1. 🎯 核心事实与官方披露的后续催化剂节点
-- **核心结论**：提炼本次通告最关键的数据指标（如主要/次要终点结果、p值、样本量、交易金额或持股变动性质）。
-- **官方预告的下一催化剂**：严格从通告原文中提取公司官方明确提到的下一步计划与时间窗口（例如：何时在医学大会公布完整数据、何时向 FDA 提交 NDA/IND、何时完成入组或启动下一阶段试验；若原文未提及具体时间点，则写“通告原文未披露具体下一时间节点”）。
-
-### 2. 🔍 内外口径比对、用词审视与隐晦风险挖掘
-- **内外口径对照与预期差**：若上方【投研库底稿】中包含公司历史 Deck/电话会承诺或外部投行预期共识（Beat/Miss 标准），请明确对比本次结果是否兑现了管理层此前承诺、是否达到外部投行预期基准。
-- **措辞与细节审视**：
-  • 若为临床进展：审视其统计口径（全人群 ITT 还是仅完成者 Completers？是否只给定性描述如“positive trend/well-tolerated”却隐瞒安慰剂对照组绝对差值、p值或3级以上不良反应/停药率？对照 ClinicalTrials.gov 登记终点看有无偏离？）。
-  • 若为内部人变动/财务通告：核查是公开市场主动增持(Code P)还是期权行权/例行扣税(Code M/F/S)；评估临床利好发布后短期内伴随增发融资(S-3/ATM)的潜在稀释风险。
-
-### 3. ⚔️ 竞争格局比对与综合信号定性
-- 横向对比同靶点/同适应症主流在研竞品或现行标准疗法（SoC），评估本次结果在行业中的真实身位。
-- **综合信号定性**：【强正向信号 / 符合预期中性信号 / 披露不充分待观察 / 负向风险预警】"""
+⚠️ 铁律（违反任何一条均为不合格）：
+1. **严禁**套用临床数据三段论（不扯 p 值/HR/泛泛竞争格局），**严禁**重复抄下方译文已写的数字，**严禁**敏感交易词汇。
+2. 按公告性质只输出 2～3 条 `• **标签**：一句话` 短句：
+   - 若为融资/股本：折价率、稀释比例、权证条款、跑道延至何时；
+   - 若为合作/BD/并购：首付真金白银 vs 远期里程碑水分、核心权益归属；
+   - 若为财报/业务更新：现金与消耗变化，及**对照上方【既有排期】指出核心管线读出窗口有无推迟或提前**（无变化对比不废话）；
+   - 若为高管变动/试验启动：关键岗位实质影响，或入组规模与预计读出节点。"""
 
     res, used_model = call_gemini(
         api_key,
         prompt,
         expect_json=False,
         use_search=False,
-        deep_thinking=True,
+        deep_thinking=(mode == "clinical_reg"),
         models=GEMINI_DEEP_MODELS,
     )
-    return (res or "深度解读暂不可用。"), (used_model or "gemini")
+    cleaned = _clean_fluff_lines(res or "")
+    if not cleaned:
+        return "深度解读暂不可用。", (used_model or "gemini")
+    return cleaned, (used_model or "gemini")
 
 
 def format_body_for_wechat_html(text):
@@ -2209,12 +2233,15 @@ def process_single_event(ev, config, access_token, vault_knowledge, processed_id
         ):
             score = max(score, 8)
 
-    # 准备深度解读（条件：高分、有实质长文、非纯日程预告，且非已一步完成利好/利空精炼的纯 SEC 法定申报）
+    # 三档触发分流：
+    # Tier 1（第三方媒体/评论）：完全取消二次大模型调用与顶部黄框，极速送达精译正文
+    # Tier 2（官方常规公告）：仅 2~3 行对口点穴（≤120 字）
+    # Tier 3（官方核心临床读出/监管决定）：仅输出标尺落档与口径排雷（≤180 字）
     deep_text = ""
-    deep_model_label = ""
-    vault_badge = ""
+    analysis_mode = "corporate_brief"
     can_deep_analyze = (
-        score >= threshold
+        is_official
+        and score >= threshold
         and ev.get("has_substantive_body", True)
         and len(body_cn.strip()) >= 120
         and "仅含标题" not in body_cn
@@ -2223,28 +2250,27 @@ def process_single_event(ev, config, access_token, vault_knowledge, processed_id
     )
 
     if can_deep_analyze:
-        time.sleep(1.5)
-        stock_vault_notes = list(vault_knowledge.get(stock["ticker"], []))
+        is_clin_reg = (
+            category in ("临床数据", "监管与上市")
+            or bool(re.search(r"(?i)\b(topline|top-line|interim\s+data|phase\s*[123i]+.*(?:data|results)|clinical\s+data|fda\s+(?:approv|accept|grant|clear|crl|complete\s+response)|pdufa|snda|nda|bla|chmp)\b", ev["title"]))
+        ) and not re.search(r"(?i)\b(initiates|first\s+patient\s+dosed|to\s+present|participate\s+in)\b", ev["title"])
+        analysis_mode = "clinical_reg" if is_clin_reg else "corporate_brief"
+
+        stock_vault_notes = [n for n in vault_knowledge.get(stock["ticker"], []) if "TransCelerate" not in str(n)]
         if stock["ticker"] == "MANE" and "ABSI" in vault_knowledge:
-            stock_vault_notes.extend(vault_knowledge["ABSI"])
-        desk_ruler_txt = ""
+            stock_vault_notes.extend([n for n in vault_knowledge["ABSI"] if "TransCelerate" not in str(n)])
         try:
             import desk_bridge
             desk_ruler_txt = desk_bridge.get_desk_ruler_context(stock["ticker"])
             if desk_ruler_txt:
-                stock_vault_notes.append(desk_ruler_txt)
+                stock_vault_notes.insert(0, desk_ruler_txt)
         except Exception:
             pass
-        res_deep, used_m = gemini_deep_analysis(
-            ev, facts, api_key, vault_notes=stock_vault_notes
+        res_deep, _ = gemini_deep_analysis(
+            ev, facts, api_key, vault_notes=stock_vault_notes, mode=analysis_mode
         )
-        if res_deep and "深度解读暂不可用" not in res_deep and len(res_deep.strip()) >= 50:
+        if res_deep and "深度解读暂不可用" not in res_deep and len(res_deep.strip()) >= 15:
             deep_text = res_deep.strip()
-            deep_model_label = used_m
-            if desk_ruler_txt:
-                vault_badge = " + 研究台标尺与投研库比对"
-            else:
-                vault_badge = " + 投研库内外口径比对" if stock_vault_notes else ""
 
     # 构建统一单条推送（深色/浅色模式 100% 自适应高对比度排版，绝不硬编码黑底黑字或白底白字）
     has_deep = bool(deep_text)
@@ -2252,16 +2278,17 @@ def process_single_event(ev, config, access_token, vault_knowledge, processed_id
         badge = "【SEC精炼】"
         body_section_title = "📊 SEC 核心提炼与股价利好/利空研判："
     else:
-        badge = f"【{'官方' if is_official else '第三方'}{'·深度' if has_deep else ''}】"
+        badge = f"【{'官方·速判' if (is_official and has_deep and analysis_mode == 'clinical_reg') else ('官方' if is_official else '第三方')}】"
         body_section_title = "📄 新闻主体内容精译与核心数据："
     push_title = f"{badge}{stock['ticker']} | {title_cn}"
 
     deep_card_html = ""
     if has_deep:
+        card_heading = "📊 标尺对照与排雷" if analysis_mode == "clinical_reg" else "💡 要点速判"
         deep_card_html = f"""
-        <div style="background:rgba(128,128,128,0.12);border-left:4px solid #f59e0b;padding:12px 14px;margin:12px 0;border-radius:4px;">
-          <div style="font-weight:bold;font-size:13.5px;margin-bottom:6px;">
-            💡 Gemini 深度投研解读 ({deep_model_label} + ClinicalTrials{vault_badge})
+        <div style="background:rgba(128,128,128,0.12);border-left:4px solid #f59e0b;padding:10px 14px;margin:10px 0;border-radius:4px;">
+          <div style="font-weight:bold;font-size:13.5px;margin-bottom:5px;">
+            {card_heading}
           </div>
           <div style="font-size:13.5px;line-height:1.68;">
             {format_body_for_wechat_html(deep_text)}

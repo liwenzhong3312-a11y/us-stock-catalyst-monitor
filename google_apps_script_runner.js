@@ -268,26 +268,25 @@ function runGmailScan(sheet, config, portfolio, startTime) {
           }
 
           let deepText = "";
-          if (score >= threshold && hasSubstantive && bodyCn.trim().length >= 120 && !bodyCn.includes("仅含标题") && !isScheduleNotice) {
-            Utilities.sleep(1000);
+          if (isOfficial && score >= threshold && hasSubstantive && bodyCn.trim().length >= 120 && !bodyCn.includes("仅含标题") && !isScheduleNotice) {
             const resDeep = geminiDeepAnalysis(geminiApiKey, matchedStock, subject, titleCn, cleanedBody);
-            if (resDeep && !resDeep.includes("深度解读暂不可用") && resDeep.trim().length >= 50) {
+            if (resDeep && !resDeep.includes("深度解读暂不可用") && resDeep.trim().length >= 15) {
               deepText = resDeep.trim();
             }
           }
 
           // 严格单条合并推送（深色/浅色模式 100% 自适应高对比度排版，绝不硬编码黑底黑字或白底白字）
           const hasDeep = Boolean(deepText);
-          const badge = `【${isOfficial ? "官方" : "第三方"}${hasDeep ? "·深度" : ""}】`;
+          const badge = `【${isOfficial ? "官方" : "第三方"}】`;
           const singleTitle = `${badge}${matchedStock.ticker} | ${titleCn}`;
           const pubTimeStr = formatDateTime(date);
 
           let deepCardHtml = "";
           if (hasDeep) {
             deepCardHtml = `
-              <div style="background:rgba(128,128,128,0.12);border-left:4px solid #f59e0b;padding:12px 14px;margin:12px 0;border-radius:4px;">
-                <div style="font-weight:bold;font-size:13.5px;margin-bottom:6px;">
-                  💡 Gemini 深度投研解读
+              <div style="background:rgba(128,128,128,0.12);border-left:4px solid #f59e0b;padding:10px 14px;margin:10px 0;border-radius:4px;">
+                <div style="font-weight:bold;font-size:13.5px;margin-bottom:5px;">
+                  💡 要点速判
                 </div>
                 <div style="font-size:13.5px;line-height:1.68;">
                   ${formatBodyHtml(deepText)}
@@ -1049,16 +1048,15 @@ ${body}
 }
 
 function geminiDeepAnalysis(apiKeyStr, stock, titleEn, titleCn, bodyEn) {
-  const prompt = `请基于以下 ${stock.ticker} (${stock.company}) 发布的真实通告内容进行客观深度的生物医药专业拆解。
+  const prompt = `你是生物医药投资研究助手。下方邮件正文已有完整中文翻译，请只输出正文未明写的 2～3 条对口增量速判（总字数 ≤150 字，严禁敏感交易字眼，严禁三段式大标题，严禁重复复述正文数字）。
 【英文原标题】：${titleEn}
-【中文翻译标题】：${titleCn}
+【中文标题】：${titleCn}
 【通告内容】：
 ${bodyEn}
 
-⚠️ 输出要求（字数控制在 350~450 字，严禁敏感交易字眼）：
-### 1. 🎯 核心事实与官方披露的后续催化剂节点
-### 2. 🔍 口径审视、用词考究与潜在隐患挖掘
-### 3. ⚔️ 竞争格局比对与综合信号定性`;
+只输出 2～3 条「• **标签**：一句话」短句：
+- 若为临床数据/监管审批：直接点出统计口径/安全暗雷（未扣安慰剂、非 ITT、缺 p 值、停药/安全信号或标签限制）；
+- 若为融资/合作/财报/其他：对口点出稀释比例/首付水分/现金消耗或核心时间表变化。`;
 
   return callGeminiApi(apiKeyStr, prompt, null, false) || "";
 }
