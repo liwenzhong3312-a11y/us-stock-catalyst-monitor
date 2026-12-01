@@ -1026,7 +1026,7 @@ def auto_register_conference_from_event(ev, facts, api_key=""):
         return 0
     title_en = str(ev.get("title") or "")
     cat = str((facts or {}).get("category") or "")
-    body_en = str(ev.get("raw_text") or "")
+    body_en = str(ev.get("body_en") or ev.get("raw_text") or "")
     body_cn = str((facts or {}).get("body_cn") or "")
     if not (CONF_ANNOUNCE_PAT.search(title_en) or cat == "事项预告" or CONF_ANNOUNCE_PAT.search(body_en[:1200])):
         return 0

@@ -434,10 +434,11 @@ def sync_event_to_desk(ev, facts, deep_text="", call_gemini_fn=None, api_key="",
             patch_doc("tickers", tk, t_doc, timeout=timeout)
             _TICKER_CACHE["docs"][tk] = t_doc
 
-        # (d) 重大事件 / Form 4 / 融资申报 -> 生成待审核提案 proposals（不直接覆写主模块）
-        should_propose = is_official and (sec_mode in ("s3_424b", "form4") or score >= 8)
-        if should_propose and call_gemini_fn and api_key:
-            _create_event_proposal(tk, t_doc, ev, facts, deep_text, call_gemini_fn, api_key, timeout=timeout)
+        # (d) 重大事件 / Form 4 / 融资申报 / SEC 红旗硬规则 -> 生成待审核提案 proposals（不直接覆写主模块）
+        redflag_items = _build_sec_redflag_items(ev, ev_date, title_cn, body_cn)
+        should_propose = bool(redflag_items) or (is_official and (sec_mode in ("s3_424b", "form4") or score >= 8))
+        if should_propose:
+            _create_event_proposal(tk, t_doc, ev, facts, deep_text, call_gemini_fn, api_key, timeout=timeout, preset_items=redflag_items)
         return True
 
     # 2. 若不在研究台建档，检查是否为某研究台标的竞品（如 WVE -> ARWR）
@@ -701,11 +702,64 @@ def normalize_proposal_items(raw_items, default_date="", default_src="", default
     return out
 
 
-def _create_event_proposal(tk, t_doc, ev, facts, deep_text, call_gemini_fn, api_key, timeout=8):
+def _build_sec_redflag_items(ev, ev_date, title_cn, body_cn):
+    """P3-B：按 SEC 表格类型与 8-K Item 代码确定性映射研究台 WTYPES 红旗预警，不依赖模型发挥。"""
+    form = str(ev.get("sec_form") or "").upper().strip()
+    sec_items = [str(x).strip() for x in (ev.get("sec_items") or []) if str(x).strip()]
+    url = str(ev.get("url") or "").strip()
+    tk = str((ev.get("stock") or {}).get("ticker") or "").upper().strip()
+    hits = []
+
+    if form.startswith("NT "):
+        hits.append(("披露方式异常", "高", f"{tk} 延迟申报 {form}"))
+    elif form in ("25", "25-NSE", "15-12G", "15-12B"):
+        hits.append(("融资与资金", "高", f"{tk} 提交 {form}（退市/注销登记风险）"))
+
+    item_rules = {
+        "4.01": ("审计或会计", "高", "更换独立审计师"),
+        "4.02": ("审计或会计", "高", "既往财务报表不可依赖（重述风险）"),
+        "1.02": ("合作变化", "高", "终止重大实质性协议"),
+        "1.03": ("融资与资金", "高", "破产或接管程序"),
+        "2.04": ("融资与资金", "高", "债务加速到期或违约触发"),
+        "3.01": ("融资与资金", "高", "退市通知或未满足继续挂牌标准"),
+        "2.05": ("研发重点转移", "中", "业务重组或退出相关费用"),
+        "2.06": ("研发重点转移", "中", "重大资产减值"),
+        "5.02": ("关键人员变动", "中", "高管/董事任免或离职"),
+    }
+    for code in sec_items:
+        if code in item_rules:
+            wtype, lv, desc = item_rules[code]
+            if code == "5.02" and re.search(r"(?i)\b(CEO|Chief Executive|CFO|Chief Financial|CMO|Chief Medical|CSO|resign|terminat)\b", str(ev.get("body_en") or "") + " " + title_cn):
+                lv = "高"
+            hits.append((wtype, lv, f"{tk} 8-K Item {code}：{desc}"))
+
+    out = []
+    for wtype, lv, tit in hits:
+        out.append({
+            "action": "add",
+            "target": "warn",
+            "reason": f"SEC 硬规则红旗自动拦截（{form or '8-K'}）",
+            "fields": {
+                "date": ev_date,
+                "type": wtype,
+                "level": lv,
+                "title": tit[:120],
+                "before": "正常履约/合规状态",
+                "after": title_cn[:180],
+                "detail": re.sub(r"\s+", " ", str(body_cn or title_cn)).strip()[:320],
+                "url": url,
+            },
+        })
+    return out
+
+
+def _create_event_proposal(tk, t_doc, ev, facts, deep_text, call_gemini_fn, api_key, timeout=8, preset_items=None):
     cat_titles = [c.get("title") for c in (t_doc.get("catalysts") or []) if c.get("title")]
     url = str(ev.get("url") or "").strip()
     ev_date = ev.get("published_at").strftime("%Y-%m-%d") if hasattr(ev.get("published_at"), "strftime") else _today_bj()
-    prompt = f"""请严格按照《生科标的研究台 genSpec》规范，将下面 {tk} 刚刚发布的官方动态抽取为 JSON 格式的「待审核提案 items」。
+    items = list(preset_items or [])
+    if call_gemini_fn and api_key:
+        prompt = f"""请严格按照《生科标的研究台 genSpec》规范，将下面 {tk} 刚刚发布的官方动态抽取为 JSON 格式的「待审核提案 items」。
 ⚠️ 铁律：
 1. 严格保留数字、剂量、时间点、样本量、对照组、金额、股数、价格与括号出处（如 `（公司8-K {ev_date[5:].replace('-','/')}）`），绝不编造！
 2. 涉及风险预警写进 target="warn"；内部人 Form 4 写进 target="insiders"；重要洞见写进 target="expect.insights"；若涉及现有催化剂（现有名称：{json.dumps(cat_titles[:6], ensure_ascii=False)}）进展或推迟，写进 target="catalysts"（名称必须与既有完全一致或新建）。
@@ -716,19 +770,22 @@ def _create_event_proposal(tk, t_doc, ev, facts, deep_text, call_gemini_fn, api_
 【标题】：{facts.get('title_cn','')} ({ev.get('title','')})
 【精译内容】：{str(facts.get('body_cn',''))[:5000]}
 【深度解读】：{str(deep_text or '')[:2000]}"""
+        try:
+            raw, _ = call_gemini_fn(api_key, prompt, expect_json=True)
+            if raw:
+                parsed = json.loads(raw)
+                ai_items = normalize_proposal_items(
+                    parsed.get("items") or [],
+                    default_date=ev_date,
+                    default_src=str(ev.get("source") or ""),
+                    default_url=url,
+                )
+                items.extend(ai_items)
+        except Exception:
+            pass
+    if not items:
+        return
     try:
-        raw, _ = call_gemini_fn(api_key, prompt, expect_json=True)
-        if not raw:
-            return
-        parsed = json.loads(raw)
-        items = normalize_proposal_items(
-            parsed.get("items") or [],
-            default_date=ev_date,
-            default_src=str(ev.get("source") or ""),
-            default_url=url,
-        )
-        if not items:
-            return
         prop_id = "mon_" + tk.lower() + "_" + hashlib.sha1(f"{ev.get('id','')}_{url}".encode("utf-8")).hexdigest()[:12]
         prop_doc = {
             "id": prop_id,
@@ -737,7 +794,7 @@ def _create_event_proposal(tk, t_doc, ev, facts, deep_text, call_gemini_fn, api_
             "source": f"哨兵实时捕获 · {ev.get('source','')}",
             "note": f"自动提取自 {facts.get('title_cn','')[:50]}",
             "createdAt": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-            "items": items[:8],
+            "items": items[:10],
         }
         patch_doc("proposals", prop_id, prop_doc, timeout=timeout)
     except Exception:

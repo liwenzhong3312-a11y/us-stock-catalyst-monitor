@@ -890,6 +890,8 @@ def fetch_sec_edgar_events(stock, cik, max_age_hours=36):
         monitored_forms = (
             "8-K", "8-K/A", "6-K", "6-K/A",
             "10-Q", "10-Q/A", "10-K", "10-K/A", "20-F",
+            "NT 10-Q", "NT 10-K", "NT 20-F",
+            "25", "25-NSE", "15-12G", "15-12B",
             "S-3", "S-3ASR", "S-3/A", "424B5", "424B4", "F-3",
             "4", "SC 13D", "SC 13G", "SC 13D/A", "SC 13G/A",
         )
@@ -971,14 +973,20 @@ def fetch_sec_edgar_events(stock, cik, max_age_hours=36):
                     dt = real_et_dt
                 body = fetch_webpage_plain_text(doc_url, is_sec=True, max_chars=16000)
 
+            items_arr = (
+                [str(x).strip() for x in items_desc if str(x).strip()]
+                if isinstance(items_desc, list)
+                else [x.strip() for x in str(items_desc or "").split(",") if x.strip()]
+            )
             item_cn = "、".join(
-                SEC_8K_ITEMS_CN.get(x.strip(), x.strip()) for x in items_desc.split(",") if x.strip()
+                SEC_8K_ITEMS_CN.get(x, x) for x in items_arr
             )
             events.append(
                 {
                     "id": event_id,
                     "event_type": "ticker_catalyst",
                     "sec_form": form,
+                    "sec_items": items_arr,
                     "sec_mode": sec_mode,
                     "is_official": True,
                     "has_substantive_body": True,
