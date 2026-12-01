@@ -40,7 +40,7 @@ AUDIO_EXTS = (".mp3", ".m4a", ".wav", ".aac", ".ogg", ".flac", ".mp4", ".webm", 
 CAPTCHA_PAT = re.compile(r"(recaptcha|hcaptcha|cf-turnstile|challenges\.cloudflare\.com|verify you are human)", re.I)
 STREAM_EXT_PAT = re.compile(r"(\.m3u8|\.mp3|\.m4a|\.aac|\.mp4|\.mpd)(\?|$)", re.I)
 WEBCAST_HOST_PAT = re.compile(
-    r"(summitcast\.com|wsw\.com|webcasts\.com|openexc\.com|openexchange|q4inc\.com|viavid\.com|notified\.com|choruscall|mediasite|on24\.com|lifescievents|gowebcasting|edge\.media-server\.com|quartr)",
+    r"(summitcast\.com|wsw\.com|webcasts\.com|openexc\.com|openexchange|q4inc\.com|viavid\.com|notified\.com|choruscall|mediasite|on24\.com|lifescievents|gowebcasting|edge\.media-server\.com|quartr|veracast\.com|vcall\.com|webcast-eqs\.com|luminatenetwork\.com)",
     re.I,
 )
 CONF_ANNOUNCE_PAT = re.compile(
@@ -1139,8 +1139,11 @@ def _discover_ir_webcasts_with_playwright(ir_url, max_wait=25):
         candidates = [ir_url] if any(k in ir_url.lower() for k in ("event", "present", "webcast")) else []
         candidates.extend([
             base,
+            f"{base}/news-events/events",
+            f"{base}/events",
             f"{base}/events-and-presentations",
             f"{base}/news-events/events-presentations",
+            f"{base}/news-and-events/events",
             f"{base}/news-and-events/events-and-presentations",
             f"{base}/events/default.aspx",
             f"{base}/events-and-presentations/default.aspx",

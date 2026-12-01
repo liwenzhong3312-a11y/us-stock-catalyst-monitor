@@ -384,7 +384,7 @@ def load_sheet_state(access_token):
         if len(row) >= 2 and str(row[0]).strip():
             config[str(row[0]).strip()] = str(row[1]).strip()
 
-    portfolio = []
+    portfolio_by_tk = {}
     for row in portfolio_rows:
         if not row or not str(row[0]).strip():
             continue
@@ -409,18 +409,24 @@ def load_sheet_state(access_token):
                 if root_dom not in OFFICIAL_IR_DOMAINS:
                     OFFICIAL_IR_DOMAINS.append(root_dom)
 
-        portfolio.append(
-            {
-                "ticker": ticker,
-                "company": company,
-                "company_clean": company_clean,
-                "exchange": exchange,
-                "keywords": keywords,
-                "avg_cost": avg_cost,
-                "pos_note": pos_note,
-                "ir_url": ir_url,
-            }
-        )
+        if ticker in portfolio_by_tk:
+            prev = portfolio_by_tk[ticker]
+            prev["keywords"] = list(dict.fromkeys(prev["keywords"] + keywords))
+            if not prev["ir_url"] and ir_url:
+                prev["ir_url"] = ir_url
+            continue
+
+        portfolio_by_tk[ticker] = {
+            "ticker": ticker,
+            "company": company,
+            "company_clean": company_clean,
+            "exchange": exchange,
+            "keywords": keywords,
+            "avg_cost": avg_cost,
+            "pos_note": pos_note,
+            "ir_url": ir_url,
+        }
+    portfolio = list(portfolio_by_tk.values())
 
     processed_ids = set()
     processed_titles = set()
