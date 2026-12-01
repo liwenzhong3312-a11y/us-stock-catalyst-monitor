@@ -153,9 +153,91 @@ def _try_ytdlp(url, out_dir):
     return None, ""
 
 
-def _capture_with_playwright(webcast_url, out_dir):
+def _fetch_summitcast_verification_code(config, max_wait_sec=18):
+    """若 SummitCast 开启了邮箱验证码，从用户 Gmail 读取最近 3 分钟验证码。"""
+    app_pw = (config or {}).get("GMAIL_APP_PASSWORD", "").strip()
+    if not app_pw:
+        return ""
+    import email as _email
+    import imaplib as _imaplib
+    deadline = time.time() + max_wait_sec
+    while time.time() < deadline:
+        try:
+            mail = _imaplib.IMAP4_SSL("imap.gmail.com", 993)
+            mail.login("neo664939@gmail.com", app_pw)
+            mail.select("INBOX", readonly=True)
+            _, data = mail.search(None, '(OR SUBJECT "verification" SUBJECT "SummitCast")')
+            nums = (data[0].split() if data and data[0] else [])[-5:]
+            for n in reversed(nums):
+                _, mdata = mail.fetch(n, "(RFC822)")
+                msg = _email.message_from_bytes(mdata[0][1])
+                raw = mdata[0][1].decode("utf-8", errors="ignore")
+                if "summitcast" in raw.lower() or "verification code" in raw.lower():
+                    m = re.search(r"\b([A-Z0-9]{4,8})\b", re.sub(r"<[^>]+>", " ", raw))
+                    if m:
+                        mail.logout()
+                        return m.group(1)
+            mail.logout()
+        except Exception:
+            pass
+        time.sleep(3)
+    return ""
+
+
+def _fill_spa_form_native(page):
+    """使用 Playwright 原生 fill()/check() 兼容 React 19 / MUI 受控表单。"""
+    any_filled = False
+    try:
+        inputs = page.locator("input:visible:not([type=hidden]):not([disabled])")
+        cnt = inputs.count()
+        for i in range(cnt):
+            el = inputs.nth(i)
+            typ = (el.get_attribute("type") or "text").lower()
+            if typ == "checkbox":
+                if not el.is_checked():
+                    el.check()
+                    any_filled = True
+                continue
+            if typ in ("submit", "button", "radio"):
+                continue
+            cur_val = el.input_value() or ""
+            if cur_val.strip():
+                continue
+            hint = " ".join([
+                el.get_attribute("name") or "",
+                el.get_attribute("id") or "",
+                el.get_attribute("placeholder") or "",
+                el.get_attribute("aria-label") or "",
+            ]).lower()
+            if "verification" in hint or "code" in hint:
+                continue
+            if "email" in hint or "mail" in hint or typ == "email":
+                el.fill("neo664939@gmail.com")
+            elif "first" in hint:
+                el.fill("Research")
+            elif "last" in hint:
+                el.fill("Desk")
+            elif "company" in hint or "firm" in hint or "org" in hint:
+                el.fill("Biotech Research")
+            elif "title" in hint or "role" in hint or "job" in hint:
+                el.fill("Analyst")
+            elif "phone" in hint or "tel" in hint:
+                el.fill("2125550100")
+            elif "name" in hint:
+                el.fill("Research Desk")
+            elif el.get_attribute("required") is not None:
+                el.fill("Research")
+            else:
+                continue
+            any_filled = True
+    except Exception:
+        pass
+    return any_filled
+
+
+def _capture_with_playwright(webcast_url, out_dir, config=None):
     """
-    使用无头 Chromium 打开 Webcast 页面，自动完成常见访客登记表单（无密码）、
+    使用无头 Chromium 打开 Webcast 页面，自动完成常见访客登记表单（含 React SPA 如 SummitCast）、
     触发播放并拦截底层 .m3u8 / .mp3 / .m4a / .mp4 媒体流请求。
     """
     _ensure_playwright_chromium()
@@ -180,12 +262,27 @@ def _capture_with_playwright(webcast_url, out_dir):
             ct = (resp.headers.get("content-type") or "").lower()
             if any(k in ct for k in ("mpegurl", "audio/", "video/mp4", "octet-stream")) and STREAM_EXT_PAT.search(resp.url):
                 captured.append((resp.url, dict(resp.request.headers)))
+            elif "application/json" in ct and any(k in resp.url.lower() for k in ("video", "stream", "session", "media")):
+                try:
+                    txt = resp.text()
+                    for m in re.finditer(r'https?://[^\s"\'<>]+(?:\.m3u8|\.mp3|\.m4a|\.mp4)[^\s"\'<>]*', txt, re.I):
+                        captured.append((m.group(0), {"Referer": page.url}))
+                except Exception:
+                    pass
 
         page.on("request", on_req)
         page.on("response", on_resp)
 
-        page.goto(webcast_url, wait_until="domcontentloaded", timeout=35000)
-        page.wait_for_timeout(2000)
+        try:
+            page.goto(webcast_url, wait_until="networkidle", timeout=40000)
+        except Exception:
+            page.goto(webcast_url, wait_until="domcontentloaded", timeout=30000)
+        try:
+            page.wait_for_selector("input, video, audio, button", timeout=10000)
+        except Exception:
+            pass
+        page.wait_for_timeout(1500)
+
         html_content = page.content()
         if CAPTCHA_PAT.search(html_content):
             browser.close()
@@ -193,42 +290,25 @@ def _capture_with_playwright(webcast_url, out_dir):
 
         page_title = (page.title() or "").strip()
 
-        # 若为登记表单页（如 wsw.com / Notified / Q4），自动填写访客信息并提交
-        for _step in range(2):
+        # 若为登记表单页（如 SummitCast / wsw.com / Notified / Q4），自动填写访客信息并提交
+        for _step in range(3):
             if captured:
                 break
-            filled = page.evaluate("""() => {
-                const inputs = [...document.querySelectorAll('input:not([type=hidden])')];
-                if (!inputs.length) return false;
-                let any = false;
-                const setVal = (el, val) => {
-                    if (el.value) return;
-                    el.focus();
-                    el.value = val;
-                    el.dispatchEvent(new Event('input', {bubbles:true}));
-                    el.dispatchEvent(new Event('change', {bubbles:true}));
-                    any = true;
-                };
-                for (const el of inputs) {
-                    const typ = (el.type || 'text').toLowerCase();
-                    if (typ === 'checkbox') { if (!el.checked) el.click(); continue; }
-                    if (typ === 'submit' || typ === 'button') continue;
-                    const hint = (el.name + ' ' + el.id + ' ' + el.placeholder + ' ' + (el.labels?.[0]?.innerText || '')).toLowerCase();
-                    if (/email|mail/.test(hint) || typ === 'email') setVal(el, 'neo664939@gmail.com');
-                    else if (/first/.test(hint)) setVal(el, 'Research');
-                    else if (/last/.test(hint)) setVal(el, 'Desk');
-                    else if (/company|firm|org/.test(hint)) setVal(el, 'Biotech Research');
-                    else if (/title|role|job/.test(hint)) setVal(el, 'Analyst');
-                    else if (/phone|tel/.test(hint)) setVal(el, '2125550100');
-                    else if (/name/.test(hint)) setVal(el, 'Research Desk');
-                    else if (el.required) setVal(el, 'Research');
-                }
-                const btn = document.querySelector('input[type=submit], button[type=submit], button[id*=submit i], button[class*=submit i]');
-                if (btn) { btn.click(); return true; }
-                return any;
-            }""")
+            vc_loc = page.locator("input[name='verification_code']:visible")
+            if vc_loc.count() > 0 and not (vc_loc.first.input_value() or "").strip():
+                code = _fetch_summitcast_verification_code(config)
+                if code:
+                    vc_loc.first.fill(code)
+
+            filled = _fill_spa_form_native(page)
             if filled:
-                page.wait_for_timeout(4000)
+                try:
+                    sub = page.locator("button[type=submit]:visible, input[type=submit]:visible, button:has-text('Submit'):visible, button:has-text('Register'):visible, button:has-text('Join'):visible")
+                    if sub.count() > 0:
+                        sub.first.click(timeout=5000)
+                except Exception:
+                    pass
+                page.wait_for_timeout(4500)
                 if CAPTCHA_PAT.search(page.content()):
                     browser.close()
                     raise CaptchaBlockedError("目标 Webcast 提交登记后触发真人验证码，无法自动抓取。")
@@ -292,7 +372,7 @@ def _capture_with_playwright(webcast_url, out_dir):
     raise RuntimeError("未能从该 Webcast 页面拦截到可下载的音频流，建议用浏览器保存音频后拖入 Google Drive 文件夹。")
 
 
-def download_and_slice_webcast(webcast_url, work_dir):
+def download_and_slice_webcast(webcast_url, work_dir, config=None):
     """下载任意 Webcast 音频并按 15 分钟切片，返回 (chunk_paths, detected_title)。"""
     raw_file = None
     title = ""
@@ -306,7 +386,7 @@ def download_and_slice_webcast(webcast_url, work_dir):
         raw_file, title = _try_ytdlp(webcast_url, work_dir)
 
     if not raw_file:
-        raw_file, title = _capture_with_playwright(webcast_url, work_dir)
+        raw_file, title = _capture_with_playwright(webcast_url, work_dir, config=config)
 
     chunks = _slice_audio_to_m4a_chunks(raw_file, work_dir, segment_seconds=900)
     return chunks, title
@@ -681,7 +761,7 @@ def process_queued_desk_webcasts(access_token, config, portfolio, send_pushplus_
 
         try:
             with tempfile.TemporaryDirectory() as tmpdir:
-                chunks, detected_title = download_and_slice_webcast(url, tmpdir)
+                chunks, detected_title = download_and_slice_webcast(url, tmpdir, config=config)
                 final_title = conf_title or detected_title or f"{sym} Webcast"
                 safe_title = re.sub(r"[^A-Za-z0-9\u4e00-\u9fa5_-]+", "_", final_title)[:50].strip("_")
                 base_name = f"{event_date}-{sym}_{safe_title}_Transcript"
