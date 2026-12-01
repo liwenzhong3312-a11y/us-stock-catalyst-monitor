@@ -31,6 +31,7 @@ DATABASE_ID = "(default)"
 _TOKEN_CACHE = {"token": "", "exp": 0.0}
 _TICKER_CACHE = {"ts": 0.0, "docs": {}, "comp_map": {}}
 _BENCH_CACHE = {"ts": 0.0, "docs": {}}
+_IR_HB_DATE = ""
 
 
 def _ensure_local_proxy():
@@ -897,3 +898,179 @@ def sync_vault_doc_to_desk(
     except Exception:
         pass
     return True
+
+
+def _norm_conf_key(text):
+    return re.sub(r"[^a-z0-9\u4e00-\u9fa5]+", "", str(text or "").lower())
+
+
+def upsert_ticker_session(
+    sym,
+    conf_title,
+    event_date,
+    fmt="炉边谈话",
+    time_et="",
+    url="",
+    ann_date="",
+    status="自动预约中",
+    note="",
+    timeout=8,
+):
+    """将参会预告或官网巡检发现同步写入 tickers/{sym}.sessions，避免人工重复建档或催取文字稿。"""
+    try:
+        if not is_enabled() or not has_desk_ticker(sym, timeout=6):
+            return False
+        tk = str(sym or "").upper().strip()
+        if not tk or not event_date:
+            return False
+        t_doc = get_doc("tickers", tk, timeout=timeout)
+        if not t_doc:
+            return False
+        sessions = list(t_doc.get("sessions") or [])
+        norm_new = _norm_conf_key(conf_title)
+        same_date_idxs = [i for i, x in enumerate(sessions) if str(x.get("date") or "") == str(event_date)]
+        match_idx = None
+        for idx in same_date_idxs:
+            norm_old = _norm_conf_key(sessions[idx].get("conf"))
+            if norm_new and norm_old and (norm_new[:14] in norm_old or norm_old[:14] in norm_new):
+                match_idx = idx
+                break
+        if match_idx is None and len(same_date_idxs) == 1:
+            match_idx = same_date_idxs[0]
+
+        if match_idx is not None:
+            old = dict(sessions[match_idx])
+            if old.get("status") in ("已完成", "跳过"):
+                return True
+            if status:
+                old["status"] = status
+            if url and (not old.get("url") or len(str(url)) > len(str(old.get("url") or ""))):
+                old["url"] = str(url).strip()
+            if note and not old.get("note"):
+                old["note"] = note
+            sessions[match_idx] = old
+        else:
+            sessions.append({
+                "conf": str(conf_title or f"{tk} Webcast").strip()[:120],
+                "fmt": str(fmt or "炉边谈话"),
+                "date": str(event_date),
+                "time": str(time_et or ""),
+                "url": str(url or ""),
+                "ann": str(ann_date or _today_bj()),
+                "status": str(status or "自动预约中"),
+                "note": str(note or "已由云端监测自动预约，会后自动抓流转译"),
+            })
+        t_doc["sessions"] = sessions
+        patch_doc("tickers", tk, t_doc, timeout=timeout)
+        _TICKER_CACHE["docs"][tk] = t_doc
+        return True
+    except Exception:
+        return False
+
+
+def complete_ticker_session(sym, conf_title, event_date, dual_pdf_link="", summary_note="", timeout=8):
+    """Webcast 转译完成（或确认无回放自动归档）后，自动回写 tickers/{sym}.sessions 与 events[].docs。"""
+    try:
+        if not is_enabled() or not has_desk_ticker(sym, timeout=6):
+            return False
+        tk = str(sym or "").upper().strip()
+        t_doc = get_doc("tickers", tk, timeout=timeout)
+        if not t_doc:
+            return False
+        today_iso = _today_bj()
+        sessions = list(t_doc.get("sessions") or [])
+        norm_new = _norm_conf_key(conf_title)
+        same_date_idxs = [i for i, x in enumerate(sessions) if str(x.get("date") or "") == str(event_date)]
+        match_idx = None
+        for idx in same_date_idxs:
+            if sessions[idx].get("status") in ("已完成", "跳过"):
+                continue
+            norm_old = _norm_conf_key(sessions[idx].get("conf"))
+            if norm_new and norm_old and (norm_new[:14] in norm_old or norm_old[:14] in norm_new):
+                match_idx = idx
+                break
+        if match_idx is None:
+            for idx in same_date_idxs:
+                if sessions[idx].get("status") not in ("已完成", "跳过"):
+                    match_idx = idx
+                    break
+
+        changed = False
+        if match_idx is not None:
+            old = dict(sessions[match_idx])
+            if dual_pdf_link:
+                old["status"] = "已完成"
+                old["done"] = today_iso
+                old["url"] = dual_pdf_link
+                old["note"] = summary_note or f"云端已自动转写英文逐字稿并生成双栏 [译].pdf，提取条目已送入待审核（{today_iso}）"
+            else:
+                old["status"] = "跳过"
+                old["done"] = today_iso
+                old["note"] = summary_note or f"云端巡检官网 IR 确认未提供公开音频回放链接（{today_iso} 自动归档）"
+            sessions[match_idx] = old
+            t_doc["sessions"] = sessions
+            changed = True
+
+        if dual_pdf_link:
+            events = list(t_doc.get("events") or [])
+            ev_idx = next((i for i, e in enumerate(events) if str(e.get("date") or "")[:10] == str(event_date)), -1)
+            if ev_idx < 0 and match_idx is not None and sessions[match_idx].get("ann"):
+                ann = str(sessions[match_idx].get("ann"))[:10]
+                ev_idx = next((i for i, e in enumerate(events) if str(e.get("date") or "")[:10] == ann), -1)
+            if ev_idx >= 0:
+                ev_obj = dict(events[ev_idx])
+                docs_list = list(ev_obj.get("docs") or [])
+                line = f"纪要 |  | {event_date} | Webcast 双语对照全文 · {conf_title} | {dual_pdf_link}"
+                if not any(dual_pdf_link in str(d) for d in docs_list):
+                    docs_list.append(line)
+                    ev_obj["docs"] = docs_list
+                    events[ev_idx] = ev_obj
+                    t_doc["events"] = events
+                    changed = True
+
+        if changed:
+            patch_doc("tickers", tk, t_doc, timeout=timeout)
+            _TICKER_CACHE["docs"][tk] = t_doc
+        return changed
+    except Exception:
+        return False
+
+
+def record_ir_heartbeat(tickers, timeout=6):
+    """每日最多写一次 Firestore：将实时新闻/邮件巡检心跳同步到 monitor.fetched.ir。"""
+    global _IR_HB_DATE
+    try:
+        if not is_enabled():
+            return 0
+        utc_today = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
+        if _IR_HB_DATE == utc_today:
+            return 0
+        hb = get_doc("macro", "ir_heartbeat", timeout=timeout) or {}
+        if hb.get("date") == utc_today:
+            _IR_HB_DATE = utc_today
+            return 0
+
+        bj_today = _today_bj()
+        docs, _ = _refresh_caches(timeout=4)
+        updated = 0
+        seen = set()
+        for sym in (tickers or []):
+            tk = str(sym or "").upper().strip()
+            if not tk or tk in seen or tk not in docs:
+                continue
+            seen.add(tk)
+            t_doc = get_doc("tickers", tk, timeout=timeout) or docs[tk]
+            mon = dict(t_doc.get("monitor") or {})
+            fetched = dict(mon.get("fetched") or {})
+            if fetched.get("ir") != bj_today:
+                fetched["ir"] = bj_today
+                mon["fetched"] = fetched
+                t_doc["monitor"] = mon
+                patch_doc("tickers", tk, t_doc, timeout=timeout)
+                _TICKER_CACHE["docs"][tk] = t_doc
+                updated += 1
+        patch_doc("macro", "ir_heartbeat", {"date": utc_today, "bjDate": bj_today, "updated": updated}, timeout=timeout)
+        _IR_HB_DATE = utc_today
+        return updated
+    except Exception:
+        return 0

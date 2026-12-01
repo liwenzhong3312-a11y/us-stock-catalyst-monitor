@@ -2546,6 +2546,11 @@ def main(duration_minutes=0):
                             if ev["id"] not in processed_ids:
                                 process_single_event(ev, config, access_token, vault_knowledge, processed_ids, processed_titles)
 
+                    try:
+                        desk_bridge.record_ir_heartbeat([s.get("ticker") for s in portfolio if s.get("ticker")])
+                    except Exception:
+                        pass
+
                 # 云盘投研库每 90 秒轻量检查一次，确保北京时间白天随时上传 PDF 均可在 1~2 分钟内立即启动双栏翻译
                 if os.environ.get("SYNC_DRIVE_VAULT", "0") == "1" and (now_t - last_vault_check >= 90) and time.time() < end_time - 60:
                     last_vault_check = time.time()

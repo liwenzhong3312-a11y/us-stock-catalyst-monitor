@@ -894,11 +894,23 @@ def finalize_transcript_to_vault_and_desk(
         except Exception:
             pass
         if has_ticker:
+            desk_bridge.complete_ticker_session(
+                ticker, conf_title or base_name, event_date, dual_pdf_link
+            )
             _update_job_status(
                 job_doc,
                 "pending",
                 f"已完成语音转写与左英右中全文精译（{len(transcript_text)} 字符），已提取催化剂、官方口径与预期洞见，请核对写入。",
-                extra={"items": items, "source": f"Webcast 语音自动转译 · {conf_title or base_name}"},
+                extra={
+                    "items": items,
+                    "source": f"Webcast 语音自动转译 · {conf_title or base_name}",
+                    "ses": {
+                        "conf": conf_title or base_name,
+                        "date": event_date,
+                        "src": "Webcast 双语对照全文",
+                        "surl": dual_pdf_link,
+                    },
+                },
             )
         else:
             desk_bridge.notify_competitor_webcast(
@@ -1113,20 +1125,30 @@ def auto_register_conference_from_event(ev, facts, api_key=""):
         }
         desk_bridge.patch_doc("proposals", pid, doc, timeout=8)
         all_props[pid] = doc
+        desk_bridge.upsert_ticker_session(
+            sym,
+            conf_title,
+            event_date,
+            url=wurl or str(ev.get("url") or ""),
+            ann_date=now_utc.strftime("%Y-%m-%d"),
+            status="自动预约中",
+            note="已由云端监测自动预约，会后自动抓流转译",
+        )
         created += 1
         print(f"[INFO] Auto-scheduled Webcast [{doc['status']}] for {sym}: {conf_title} ({event_date})")
     return created
 
 
-def _discover_ir_webcasts_with_playwright(ir_url, max_wait=25):
-    """使用无头 Chromium 访问公司官网 IR Events & Presentations 页，提取外部 Webcast 链接及标题/日期。"""
-    if not ir_url:
+def _discover_ir_webcasts_with_playwright(ir_url, extra_urls=None, max_wait=25):
+    """使用无头 Chromium 访问公司官网 IR Events & Presentations 页或指定公告页，提取外部 Webcast 链接及标题/日期。"""
+    if not ir_url and not extra_urls:
         return []
     _ensure_playwright_chromium()
     from playwright.sync_api import sync_playwright
 
-    parsed = urllib.parse.urlparse(ir_url)
-    base = f"{parsed.scheme or 'https'}://{parsed.netloc}"
+    base_ref = ir_url or (extra_urls[0] if extra_urls else "")
+    parsed = urllib.parse.urlparse(base_ref)
+    base = f"{parsed.scheme or 'https'}://{parsed.netloc}" if parsed.netloc else ""
     found = []
 
     with sync_playwright() as p:
@@ -1136,38 +1158,47 @@ def _discover_ir_webcasts_with_playwright(ir_url, max_wait=25):
         )
         page = ctx.new_page()
         visited = set()
-        candidates = [ir_url] if any(k in ir_url.lower() for k in ("event", "present", "webcast")) else []
-        candidates.extend([
-            base,
-            f"{base}/news-events/events",
-            f"{base}/events",
-            f"{base}/events-and-presentations",
-            f"{base}/news-events/events-presentations",
-            f"{base}/news-and-events/events",
-            f"{base}/news-and-events/events-and-presentations",
-            f"{base}/events/default.aspx",
-            f"{base}/events-and-presentations/default.aspx",
-        ])
+        candidates = []
+        for eu in (extra_urls or []):
+            u_clean = str(eu or "").strip()
+            if u_clean.startswith("http") and u_clean not in candidates:
+                candidates.append(u_clean)
+        if ir_url and any(k in ir_url.lower() for k in ("event", "present", "webcast")) and ir_url not in candidates:
+            candidates.append(ir_url)
+        if base:
+            candidates.extend([
+                base,
+                f"{base}/news-events/events",
+                f"{base}/events",
+                f"{base}/events-and-presentations",
+                f"{base}/news-events/events-presentations",
+                f"{base}/news-and-events/events",
+                f"{base}/news-and-events/events-and-presentations",
+                f"{base}/events/default.aspx",
+                f"{base}/events-and-presentations/default.aspx",
+            ])
 
         try:
             # 先访问首页/IR页，动态发现真实的 Events & Presentations 导航链接
-            try:
-                page.goto(base, wait_until="domcontentloaded", timeout=20000)
-                page.wait_for_timeout(1500)
-                if not CAPTCHA_PAT.search(page.content()):
-                    nav_hrefs = page.evaluate("""() => {
-                        return [...document.querySelectorAll('a[href]')]
-                            .filter(a => /event|present|webcast/i.test((a.innerText||'') + ' ' + (a.getAttribute('href')||'')))
-                            .map(a => a.href)
-                            .filter(u => /^https?:/i.test(u) && !/email-alert|ical|mailto/i.test(u));
-                    }""")
-                    for nh in reversed(nav_hrefs[:6]):
-                        if nh.startswith(base) and nh not in candidates:
-                            candidates.insert(0, nh)
-            except Exception:
-                pass
+            if base:
+                try:
+                    page.goto(base, wait_until="domcontentloaded", timeout=20000)
+                    page.wait_for_timeout(1500)
+                    if not CAPTCHA_PAT.search(page.content()):
+                        nav_hrefs = page.evaluate("""() => {
+                            return [...document.querySelectorAll('a[href]')]
+                                .filter(a => /event|present|webcast/i.test((a.innerText||'') + ' ' + (a.getAttribute('href')||'')))
+                                .map(a => a.href)
+                                .filter(u => /^https?:/i.test(u) && !/email-alert|ical|mailto/i.test(u));
+                        }""")
+                        for nh in reversed(nav_hrefs[:6]):
+                            if nh.startswith(base) and nh not in candidates:
+                                candidates.insert(len(extra_urls or []), nh)
+                except Exception:
+                    pass
 
-            for target in candidates[:5]:
+            detail_pages = []
+            for target in candidates[:6]:
                 if target in visited:
                     continue
                 visited.add(target)
@@ -1198,11 +1229,48 @@ def _discover_ir_webcasts_with_playwright(ir_url, max_wait=25):
                                 "context": it.get("ctxText") or "",
                                 "date": _parse_english_date(it.get("ctxText") or ""),
                             })
+                        elif base and href.startswith(base) and href not in visited and href not in detail_pages:
+                            if re.search(r"(/event-details/|/events/[^/]+|-webcast-|/news-release-details/.*webcast)", href, re.I):
+                                detail_pages.append(href)
                     if page_hits:
                         found.extend(page_hits)
                         break
                 except Exception:
                     continue
+
+            # 若列表页仅放了事件详情子页，跟进打开最多 4 个子页提取外部 Webcast 链接
+            if not found and detail_pages:
+                for dp in detail_pages[:4]:
+                    if dp in visited:
+                        continue
+                    visited.add(dp)
+                    try:
+                        page.goto(dp, wait_until="domcontentloaded", timeout=18000)
+                        page.wait_for_timeout(1400)
+                        if CAPTCHA_PAT.search(page.content()):
+                            break
+                        items = page.evaluate("""() => {
+                            const out = [];
+                            document.querySelectorAll('a[href]').forEach(a => {
+                                const href = a.href || '';
+                                const text = (a.innerText || '').trim();
+                                const container = a.closest('article, li, tr, .event-item, .views-row, .module_item, div') || a.parentElement;
+                                const ctxText = (container ? container.innerText : text).replace(/\\s+/g, ' ').trim().slice(0, 320);
+                                out.push({href, text, ctxText});
+                            });
+                            return out;
+                        }""")
+                        for it in items:
+                            href = it.get("href") or ""
+                            if WEBCAST_HOST_PAT.search(href) or STREAM_EXT_PAT.search(href):
+                                found.append({
+                                    "url": href,
+                                    "linkText": it.get("text") or "",
+                                    "context": it.get("ctxText") or "",
+                                    "date": _parse_english_date(it.get("ctxText") or ""),
+                                })
+                    except Exception:
+                        continue
         finally:
             browser.close()
 
@@ -1245,27 +1313,35 @@ def promote_and_sweep_ir_webcasts(portfolio, all_props, deadline=None):
         stock = portfolio_map.get(sym) or {}
         ir_url = str(doc.get("irUrl") or stock.get("ir_url") or "").strip()
 
-        if not wurl and ir_url:
+        if not wurl and (ir_url or doc.get("announcementUrl")):
+            extra_u = [doc.get("announcementUrl")] if doc.get("announcementUrl") else []
             try:
-                ir_hits = _discover_ir_webcasts_with_playwright(ir_url)
-                # 优先按日期匹配，其次按会议关键词匹配
+                ir_hits = _discover_ir_webcasts_with_playwright(ir_url, extra_urls=extra_u)
+                # 优先按日期匹配，其次按中英文会议关键词匹配（严禁盲配无关场次）
                 best_url = ""
-                kw_tokens = [w.lower() for w in re.findall(r"[A-Za-z]{4,}", conf_title) if w.lower() not in ("global", "healthcare", "conference", "annual", "investor")]
+                kw_tokens = [
+                    w.lower() for w in re.findall(r"[A-Za-z0-9]{2,}", conf_title)
+                    if w.lower() not in ("global", "healthcare", "conference", "annual", "investor", "2025", "2026", "2027")
+                ]
+                if any(cn in conf_title for cn in ("财报", "业绩", "季报", "年报")):
+                    kw_tokens.extend(["earnings", "financial", "results", "quarter", "fiscal"])
+                if any(cn in conf_title for cn in ("摩根士丹利",)):
+                    kw_tokens.extend(["morgan", "stanley"])
                 for h in ir_hits:
                     if event_date and h.get("date") == event_date:
                         best_url = h["url"]
                         break
-                    ctx_low = (h.get("context") or "").lower()
+                    ctx_low = ((h.get("context") or "") + " " + (h.get("linkText") or "")).lower()
                     if kw_tokens and any(k in ctx_low for k in kw_tokens):
                         best_url = h["url"]
                         break
-                if not best_url and ir_hits:
-                    best_url = ir_hits[0]["url"]
                 wurl = best_url
             except Exception as e:
                 print(f"[WARN] IR webcast discovery failed for {sym}: {e}")
 
         payload = {k: v for k, v in doc.items() if k != "id"}
+        ev_dt_obj = _parse_iso_utc(f"{event_date}T00:00:00Z") if re.match(r"^\d{4}-\d{2}-\d{2}$", event_date) else None
+        is_stale_past = bool(ev_dt_obj and (now_utc - ev_dt_obj).total_seconds() > 3 * 86400)
         if wurl:
             payload["webcastUrl"] = wurl
             payload["status"] = "queued_webcast"
@@ -1274,6 +1350,15 @@ def promote_and_sweep_ir_webcasts(portfolio, all_props, deadline=None):
             doc.update(payload)
             promoted += 1
             print(f"[INFO] Promoted scheduled_webcast -> queued_webcast for {sym}: {wurl}")
+        elif doc.get("autoDiscovered") and (is_stale_past or retries >= 5):
+            today_str = now_utc.strftime("%Y-%m-%d")
+            note_msg = f"云端巡检官网 IR 确认未提供公开音频回放链接（{today_str} 自动归档）"
+            payload["status"] = "dismissed"
+            payload["doneAt"] = now_utc.isoformat()
+            payload["summary"] = note_msg
+            desk_bridge.patch_doc("proposals", pid, payload, timeout=8)
+            desk_bridge.complete_ticker_session(sym, conf_title, event_date, "", summary_note=note_msg)
+            doc.update(payload)
         elif retries < 5:
             next_dt = now_utc + datetime.timedelta(hours=3)
             payload["retryCount"] = retries + 1
@@ -1366,6 +1451,15 @@ def promote_and_sweep_ir_webcasts(portfolio, all_props, deadline=None):
                 }
                 desk_bridge.patch_doc("proposals", pid, doc, timeout=8)
                 all_props[pid] = doc
+                desk_bridge.upsert_ticker_session(
+                    sym,
+                    conf_title,
+                    dt_str,
+                    url=u,
+                    ann_date=now_utc.strftime("%Y-%m-%d"),
+                    status="自动预约中",
+                    note="官网 Events 巡检发现，已排入云端自动抓流转译",
+                )
                 promoted += 1
         except Exception as e:
             print(f"[WARN] IR periodic sweep failed for {sym}: {e}")
