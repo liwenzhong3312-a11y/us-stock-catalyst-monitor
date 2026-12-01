@@ -468,6 +468,146 @@ def sync_event_to_desk(ev, facts, deep_text="", call_gemini_fn=None, api_key="",
     return True
 
 
+def _normalize_insight_topic(text):
+    t = str(text or "")
+    if any(k in t for k in ("患者", "医生", "KOL", "依从")):
+        return "医生与患者"
+    if any(k in t for k in ("疗效", "终点", "p值", "ORR", "入组", "筛败")):
+        return "疗效门槛"
+    if any(k in t for k in ("竞品", "竞争", "Oxervate", "一线")):
+        return "竞争格局"
+    if any(k in t for k in ("安全", "给药", "剂量", "滴眼", "吸入")):
+        return "安全与给药"
+    if any(k in t for k in ("可信度", "延期", "兑现")):
+        return "管理层可信度"
+    return "商业化"
+
+
+def _sanitize_view_fields(f, cat_fallback="", default_date="", default_src="", default_url=""):
+    allowed = {
+        "cat", "side", "src", "date", "venue", "eff", "frame", "args",
+        "safety", "focus", "tone", "chg", "toneWhy", "diffStatus", "diffNote", "full", "url",
+    }
+    out = {k: v for k, v in (f or {}).items() if k in allowed and v not in (None, "")}
+    if not out.get("cat") and cat_fallback:
+        out["cat"] = cat_fallback
+    if not out.get("args") and f and f.get("text"):
+        out["args"] = str(f["text"]).strip()
+    out.setdefault("side", "公司")
+    if default_src and not out.get("src"):
+        out["src"] = default_src
+    if default_date and not out.get("date"):
+        out["date"] = default_date
+    out.setdefault("full", "是")
+    if default_url and not out.get("url"):
+        out["url"] = default_url
+    return out
+
+
+def _sanitize_insight_fields(f, cat_fallback="", default_date="", default_src=""):
+    allowed = {"topic", "claim", "evidence", "sowhat", "src", "date", "mod"}
+    out = {k: v for k, v in (f or {}).items() if k in allowed and v not in (None, "")}
+    if not out.get("claim"):
+        out["claim"] = str((f or {}).get("title") or cat_fallback or "会议核心结论").strip()
+    if not out.get("evidence") and (f or {}).get("ev"):
+        out["evidence"] = str(f["ev"]).strip()
+    if not out.get("sowhat") and (f or {}).get("take"):
+        out["sowhat"] = str(f["take"]).strip()
+    if out.get("sowhat") and not str(out["sowhat"]).startswith("AI 判断"):
+        out["sowhat"] = "AI 判断：" + str(out["sowhat"]).lstrip("：: ")
+    valid_topics = {"医生与患者", "疗效门槛", "竞争格局", "安全与给药", "商业化", "管理层可信度"}
+    if out.get("topic") not in valid_topics:
+        out["topic"] = _normalize_insight_topic(f"{out.get('claim','')} {out.get('evidence','')} {out.get('sowhat','')}")
+    if default_src and not out.get("src"):
+        out["src"] = default_src
+    if default_date and not out.get("date"):
+        out["date"] = default_date
+    return out
+
+
+def normalize_proposal_items(raw_items, default_date="", default_src="", default_url=""):
+    """将 Gemini 返回的提案项强校验并拆平为研究台 openReview() 可直接渲染的 {action, target, reason, fields}。"""
+    out = []
+    seen_sources = set()
+
+    def _add_source(title, url, reason="自动归档来源"):
+        t = str(title or "").strip()
+        u = str(url or default_url or "").strip()
+        if not t or (t, u) in seen_sources:
+            return
+        seen_sources.add((t, u))
+        out.append({
+            "action": "add",
+            "target": "sources",
+            "reason": reason,
+            "fields": {"title": t, "url": u} if u else {"title": t},
+        })
+
+    for it in (raw_items or []):
+        if not isinstance(it, dict):
+            continue
+        target = str(it.get("target") or "").strip()
+        fields = it.get("fields")
+        action = str(it.get("action") or "add").strip()
+        reason = str(it.get("reason") or "").strip()
+
+        if target and isinstance(fields, dict) and fields:
+            if target == "expect.views":
+                clean_f = _sanitize_view_fields(fields, "", default_date, default_src, default_url)
+                if clean_f.get("cat") and (clean_f.get("args") or clean_f.get("eff") or clean_f.get("frame")):
+                    out.append({"action": action, "target": target, "reason": reason or "提取自官方口径", "fields": clean_f})
+            elif target == "expect.insights":
+                clean_f = _sanitize_insight_fields(fields, "", default_date, default_src)
+                if clean_f.get("claim"):
+                    out.append({"action": action, "target": target, "reason": reason or "提取自核心洞见", "fields": clean_f})
+            elif target == "sources":
+                _add_source(fields.get("title"), fields.get("url"), reason or "自动归档文献来源")
+            else:
+                out.append({"action": action, "target": target, "reason": reason, "fields": fields})
+            continue
+
+        # 兼容嵌套结构拆平：{"cat": ..., "expect": {"views": [...], "insights": ...}, "sources": [...]}
+        cat_name = str(it.get("cat") or "").strip()
+        exp_obj = it.get("expect") if isinstance(it.get("expect"), dict) else {}
+        for v in (exp_obj.get("views") or []):
+            if not isinstance(v, dict):
+                continue
+            clean_v = _sanitize_view_fields(v, cat_name, default_date, default_src, default_url)
+            if clean_v.get("cat") and (clean_v.get("args") or clean_v.get("eff") or clean_v.get("frame")):
+                out.append({
+                    "action": "add",
+                    "target": "expect.views",
+                    "reason": f"提取「{clean_v['cat']}」官方口径",
+                    "fields": clean_v,
+                })
+        ins_raw = exp_obj.get("insights")
+        if isinstance(ins_raw, str) and ins_raw.strip():
+            sowhat_txt = ins_raw.strip()
+            claim_txt = sowhat_txt.replace("AI 判断：", "").split("；")[0].split("。")[0][:90].strip()
+            clean_i = _sanitize_insight_fields(
+                {"claim": claim_txt or f"{cat_name} 核心判断", "sowhat": sowhat_txt, "evidence": (exp_obj.get("views") or [{}])[0].get("text", "")[:260]},
+                cat_name,
+                default_date,
+                default_src,
+            )
+            out.append({
+                "action": "add",
+                "target": "expect.insights",
+                "reason": f"提炼「{cat_name or clean_i['claim']}」研究洞见",
+                "fields": clean_i,
+            })
+        elif isinstance(ins_raw, list):
+            for sub_i in ins_raw:
+                if isinstance(sub_i, dict):
+                    clean_i = _sanitize_insight_fields(sub_i, cat_name, default_date, default_src)
+                    if clean_i.get("claim"):
+                        out.append({"action": "add", "target": "expect.insights", "reason": "提炼研究洞见", "fields": clean_i})
+        for s in (it.get("sources") or []):
+            if isinstance(s, dict):
+                _add_source(s.get("title"), s.get("url"), "自动归档 Webcast 双语对照全文 PDF")
+    return out
+
+
 def _create_event_proposal(tk, t_doc, ev, facts, deep_text, call_gemini_fn, api_key, timeout=8):
     cat_titles = [c.get("title") for c in (t_doc.get("catalysts") or []) if c.get("title")]
     url = str(ev.get("url") or "").strip()
@@ -488,7 +628,12 @@ def _create_event_proposal(tk, t_doc, ev, facts, deep_text, call_gemini_fn, api_
         if not raw:
             return
         parsed = json.loads(raw)
-        items = parsed.get("items") or []
+        items = normalize_proposal_items(
+            parsed.get("items") or [],
+            default_date=ev_date,
+            default_src=str(ev.get("source") or ""),
+            default_url=url,
+        )
         if not items:
             return
         prop_id = "mon_" + tk.lower() + "_" + hashlib.sha1(f"{ev.get('id','')}_{url}".encode("utf-8")).hexdigest()[:12]
@@ -564,9 +709,9 @@ def sync_vault_doc_to_desk(
     prompt = f"""请严格按照《生科标的研究台 genSpec》与【第 0 条严谨无损铁律】，把下面刚翻译好的 {tk} 文献拆解为研究台 `proposals` JSON。
 ⚠️ 铁律要求：
 1. 绝对严谨无损：必须保留原文所有样本量(n=)、剂量组、评估周数、终点定义、对照组数值、统计 p 值、时间窗口与出处，原文没写的口径写「未说明」，严禁脑补或压缩丢失细节！
-2. `expect.views` 的 `cat` 字段必须优先精确选用以下已有催化剂全称：{json.dumps(cat_titles[:6], ensure_ascii=False)}；`side` 填 `"{side_hint}"`；`full` 填 `"是"`；`url` 填 `"{pdf_link or raw_link}"`。
-3. 投行研报还应抽取 `banks`（`firm`, `date`, `rating`, `pt`, `pos`, `peak`, `bullV`, `bearV`, `thesis`）和 `expect.insights`（`date`, `title`, `ev` 客观事实, `take` 以 `AI 判断：` 开头, `src`, `mod`, `url`）。
-4. 顺便产出 1 条 `sources`（`date`, `title`, `type`: `"{role_label}"`, `url`: `"{pdf_link}"`）。
+2. `expect.views` 的 `fields` 精确键名：`cat`（必须优先选用：{json.dumps(cat_titles[:6], ensure_ascii=False)}）、`side`（`"{side_hint}"`）、`src`、`date`、`venue`、`eff`（数字/门槛预期）、`frame`（定调）、`args`（核心论点与全文细节）、`safety`、`focus`、`full`（`"是"`）、`url`（`"{pdf_link or raw_link}"`）。
+3. 投行研报还应抽取 `banks`（`date`, `firm`, `action`, `rating`, `ptOld`, `ptNew`, `bullV`, `bearV`, `pos`, `peak`, `peakBasis`, `thesis`, `assumptions`）与 `expect.insights`（`topic` 仅限 `"医生与患者"|"疗效门槛"|"竞争格局"|"安全与给药"|"商业化"|"管理层可信度"`、`claim`、`evidence`、`sowhat` 以 `AI 判断：` 开头、`src`、`date`、`mod`）。
+4. 顺便产出 1 条 `sources`（`fields` 仅含 `title` 与 `url`：`"{pdf_link}"`）。
 5. 仅输出 JSON 对象：{{"items": [{{"action":"add","target":"expect.views|banks|expect.insights|sources|catalysts","reason":"提取自 {fname}","fields":{{...}}}}]}}。
 
 【文献名称】：{fname}
@@ -580,7 +725,12 @@ def sync_vault_doc_to_desk(
         if not raw:
             return True
         parsed = json.loads(raw)
-        items = parsed.get("items") or []
+        items = normalize_proposal_items(
+            parsed.get("items") or [],
+            default_date=bj_today,
+            default_src=fname,
+            default_url=pdf_link or raw_link or "",
+        )
         if not items:
             return True
         prop_id = "vault_" + tk.lower() + "_" + hashlib.sha1(f"{fname}_{pdf_link}".encode("utf-8")).hexdigest()[:12]

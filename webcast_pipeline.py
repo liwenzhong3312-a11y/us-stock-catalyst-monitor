@@ -858,20 +858,27 @@ def finalize_transcript_to_vault_and_desk(
         cat_titles = [c.get("title") for c in (desk_doc.get("catalysts") or []) if c.get("title")]
         prompt = f"""请严格按照《生科标的研究台 genSpec》与【第 0 条严谨无损铁律】，从以下 {ticker} 会议逐字稿中抽取待审核提案 items。
 ⚠️ 铁律：
-1. 会议口径全部写进 `expect.views`（`side: "公司"`, `src: "公司口径（{conf_title or base_name}）"`, `date: "{event_date}"`, `full: "是"`, `url: "{dual_pdf_link}"`），`cat` 必须严格匹配：{json.dumps(cat_titles[:6], ensure_ascii=False)}；
-2. 保留原文所有样本量、剂量、时间点、数值口径；
-3. 另抽取 `expect.insights`（带 `AI 判断：`）及 1 条 `sources`（`date: "{event_date}"`, `title: "{conf_title or base_name}（双语对照逐字稿）"`, `type: "会议纪要"`, `url: "{dual_pdf_link}"`）；
-4. 只返回 JSON 对象：{{"items":[...]}}。
+1. 每条 item 必须严格使用扁平结构：{{"action":"add","target":"expect.views|expect.insights|sources","reason":"一句话依据","fields":{{...}}}}。
+2. `expect.views` 的 `fields` 精确键名：`cat`（严格匹配：{json.dumps(cat_titles[:6], ensure_ascii=False)}）、`side`（`"公司"`）、`src`（`"公司口径（{conf_title or base_name}）"`）、`date`（`"{event_date}"`）、`venue`、`eff`（数字/门槛预期）、`frame`（定调）、`args`（完整会议口径，保留所有样本量/剂量/时间点/数值）、`safety`、`focus`、`full`（`"是"`）、`url`（`"{dual_pdf_link}"`）。
+3. `expect.insights` 的 `fields` 精确键名：`topic`（仅限 `"医生与患者"|"疗效门槛"|"竞争格局"|"安全与给药"|"商业化"|"管理层可信度"`）、`claim`、`evidence`、`sowhat`（以 `AI 判断：` 开头）、`src`、`date`。
+4. 另附 1 条 `sources`（`fields` 仅含 `"title": "{conf_title or base_name}（双语对照逐字稿）"`, `"url": "{dual_pdf_link}"`）。
+5. 只返回 JSON 对象：{{"items":[...]}}。
 
 【会议逐字稿原文】：
 {transcript_text[:22000]}"""
-        items = [{"action": "add", "target": "sources", "reason": "自动归档 Webcast 双语对照全文 PDF", "fields": {"date": event_date, "title": f"{conf_title or base_name}（双语逐字稿）", "type": "会议纪要", "url": dual_pdf_link}}]
+        items = [{"action": "add", "target": "sources", "reason": "自动归档 Webcast 双语对照全文 PDF", "fields": {"title": f"{conf_title or base_name}（双语对照逐字稿）", "url": dual_pdf_link}}]
         try:
             raw_json, _ = vault_sync.call_gemini_with_rotation(api_keys, prompt, expect_json=True, deep_thinking=True)
             if raw_json:
                 parsed = json.loads(raw_json)
-                if parsed.get("items"):
-                    items = parsed["items"][:12]
+                cleaned = desk_bridge.normalize_proposal_items(
+                    parsed.get("items") or [],
+                    default_date=event_date,
+                    default_src=f"公司口径（{conf_title or base_name}）",
+                    default_url=dual_pdf_link,
+                )
+                if cleaned:
+                    items = cleaned[:16]
         except Exception:
             pass
         _update_job_status(
