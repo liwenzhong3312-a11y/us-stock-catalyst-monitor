@@ -62,3 +62,4 @@
 - 通过 `FIREBASE_OAUTH_JSON` Secret 在独立异常隔离块与短超时（4–8s）保护下，严格执行「**先推微信、后走桥接**」：
   1. 微信深度解读前拉取研究台预设 `Beat/Meet/Miss` 标尺与共享基准库作为对比上下文；
   2. 微信推送与 Sheet 归档完成后，增量写入研究台 `alerts` / `events` / `media`，重大变动及云盘新译文献一律生成 `proposals` 待审核提案（不覆盖本人字段），并支持 `WVE` 等竞品向 `ARWR` 自动联动告警。
+  3. **Webcast 语音全自动转译闭环 (`webcast_pipeline.py`)**：支持在研究台前端点击「🎙️ Webcast 转译」提交回放链接（`status="queued_webcast"`），或直接将 `.mp3/.m4a/.mp4/.wav` 拖入 Google Drive 标的目录；云端自动完成访客登记嗅探抓流 → `ffmpeg` 15 分钟切片 → Gemini 听音生成完整英文逐字稿 → 生成英文原稿 PDF 与左英右中双栏 `[译].pdf` → 微信推送并转为研究台待审核提案。

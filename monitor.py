@@ -2542,6 +2542,18 @@ def main(duration_minutes=0):
                         )
                     except Exception as ve:
                         print(f"[WARN] Periodic vault sync check error: {ve}")
+                    if time.time() < end_time - 240:
+                        try:
+                            import webcast_pipeline
+                            webcast_pipeline.process_queued_desk_webcasts(
+                                access_token,
+                                config,
+                                portfolio,
+                                send_pushplus_fn=send_pushplus,
+                                deadline=end_time - 35,
+                            )
+                        except Exception as wce:
+                            print(f"[WARN] Webcast queue check error: {wce}")
 
                 time.sleep(10)
             print("[INFO] Monitor run completed cleanly.")

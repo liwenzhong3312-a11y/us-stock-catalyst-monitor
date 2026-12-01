@@ -1828,10 +1828,26 @@ def sync_drive_vault(
                 or "powerpoint" in mime_low
             )
 
+            is_audio = (
+                fname_low.endswith((".mp3", ".m4a", ".wav", ".aac", ".ogg", ".flac", ".mp4", ".webm", ".mkv"))
+                or mime_low.startswith("audio/")
+                or mime_low.startswith("video/")
+            )
+
             dual_pdf_bytes = None
             summary = ""
             bilingual_md = ""
-            if is_pdf:
+            if is_audio:
+                import webcast_pipeline
+                raw_bytes = download_drive_file_bytes(access_token, fmeta)
+                webcast_pipeline.process_audio_drive_file(
+                    access_token, config, stock, fmeta, raw_bytes,
+                    send_pushplus_fn=send_pushplus_fn, deadline=deadline
+                )
+                processed_vault_ids.add(v_id)
+                processed_count += 1
+                continue
+            elif is_pdf:
                 raw_bytes = download_drive_file_bytes(access_token, fmeta)
                 dual_pdf_bytes, summary, bilingual_md = translate_pdf_preserve_layout_side_by_side(
                     api_keys, stock, role_label, fname, raw_bytes, deadline=deadline
