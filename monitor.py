@@ -2368,6 +2368,11 @@ def process_single_event(ev, config, access_token, vault_knowledge, processed_id
         )
     except Exception as dbe:
         print(f"[WARN] Desk bridge skipped: {dbe}")
+    try:
+        import webcast_pipeline
+        webcast_pipeline.auto_register_conference_from_event(ev, facts, api_key=api_key)
+    except Exception as wbe:
+        print(f"[WARN] Auto conference scheduler skipped: {wbe}")
 
 
 def _us_eastern_now(now_utc=None):

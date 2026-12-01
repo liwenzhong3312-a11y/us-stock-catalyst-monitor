@@ -525,6 +525,91 @@ def _sanitize_insight_fields(f, cat_fallback="", default_date="", default_src=""
     return out
 
 
+def _sanitize_catalyst_fields(f, default_date=""):
+    allowed = {"title", "short", "tier", "owner", "who", "type", "date", "label", "confirmed", "impact"}
+    out = {k: v for k, v in (f or {}).items() if k in allowed and v not in (None, "")}
+    if not out.get("title"):
+        return {}
+    out.setdefault("tier", "关键")
+    if out["tier"] not in ("关键", "观察"):
+        out["tier"] = "关键"
+    out.setdefault("owner", "self")
+    if out["owner"] not in ("self", "competitor"):
+        out["owner"] = "self"
+    valid_types = {"临床数据", "临床启动", "监管", "财报", "学术会议", "融资", "合作", "竞品数据", "其他"}
+    if out.get("type") not in valid_types:
+        out["type"] = "临床数据"
+    out.setdefault("confirmed", "no")
+    if out["confirmed"] not in ("yes", "no"):
+        out["confirmed"] = "no"
+    if out.get("impact") not in ("高", "中", "低"):
+        out["impact"] = "高"
+    if default_date and not out.get("date"):
+        out["date"] = default_date
+    return out
+
+
+def _sanitize_warn_fields(f, default_date="", default_url=""):
+    allowed = {"date", "type", "level", "title", "before", "after", "detail", "url"}
+    out = {k: v for k, v in (f or {}).items() if k in allowed and v not in (None, "")}
+    if not out.get("title"):
+        return {}
+    if out.get("level") not in ("高", "中", "低"):
+        out["level"] = "中"
+    if default_date and not out.get("date"):
+        out["date"] = default_date
+    if default_url and not out.get("url"):
+        out["url"] = default_url
+    return out
+
+
+def has_desk_ticker(sym, timeout=6):
+    if not is_enabled():
+        return False
+    tk = str(sym or "").upper().strip()
+    if not tk:
+        return False
+    docs, _ = _refresh_caches(timeout=timeout)
+    if tk in docs:
+        return True
+    return bool(get_doc("tickers", tk, timeout=timeout))
+
+
+def notify_competitor_webcast(sym, company, conf_title, summary, pdf_link, timeout=8):
+    """非研究台建档标的（如 WVE 等竞品）完成大会转译后，向关联的研究台标的发送 alerts 提醒。"""
+    if not is_enabled():
+        return 0
+    tk = str(sym or "").upper().strip()
+    docs, comp_map = _refresh_caches(timeout=timeout)
+    targets = set(comp_map.get(tk, set()))
+    blob_up = f"{conf_title} {company}".upper()
+    for kw, syms in comp_map.items():
+        if kw in blob_up:
+            targets.update(syms)
+    bj_today = _today_bj()
+    sent = 0
+    for target_sym in targets:
+        if target_sym not in docs:
+            continue
+        t_doc = get_doc("tickers", target_sym, timeout=timeout) or docs[target_sym]
+        alerts = list(t_doc.get("alerts") or [])
+        comp_title = f"[竞品 {tk} 纪要] {str(conf_title or tk)[:85]}"
+        if not _is_dup_item(alerts, pdf_link, comp_title):
+            alerts.insert(0, {
+                "date": bj_today,
+                "kind": "竞品",
+                "level": "中",
+                "read": "no",
+                "title": comp_title,
+                "detail": f"竞品 {tk}（{company}）Webcast 已自动转译为双语全文 PDF：{re.sub(r'\\s+', ' ', str(summary or ''))[:220]}",
+                "url": pdf_link or "",
+            })
+            t_doc["alerts"] = alerts[:80]
+            patch_doc("tickers", target_sym, t_doc, timeout=timeout)
+            sent += 1
+    return sent
+
+
 def normalize_proposal_items(raw_items, default_date="", default_src="", default_url=""):
     """将 Gemini 返回的提案项强校验并拆平为研究台 openReview() 可直接渲染的 {action, target, reason, fields}。"""
     out = []
@@ -562,6 +647,14 @@ def normalize_proposal_items(raw_items, default_date="", default_src="", default
                     out.append({"action": action, "target": target, "reason": reason or "提取自核心洞见", "fields": clean_f})
             elif target == "sources":
                 _add_source(fields.get("title"), fields.get("url"), reason or "自动归档文献来源")
+            elif target == "catalysts":
+                clean_f = _sanitize_catalyst_fields(fields, default_date)
+                if clean_f.get("title"):
+                    out.append({"action": action, "target": target, "reason": reason or "会议披露新催化剂/时间窗", "fields": clean_f})
+            elif target == "warn":
+                clean_f = _sanitize_warn_fields(fields, default_date, default_url)
+                if clean_f.get("title"):
+                    out.append({"action": action, "target": target, "reason": reason or "会议口径预警信号", "fields": clean_f})
             else:
                 out.append({"action": action, "target": target, "reason": reason, "fields": fields})
             continue

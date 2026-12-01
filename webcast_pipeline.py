@@ -18,6 +18,7 @@ Webcast 语音全自动抓取、无损切片、Gemini 原生听音转写与双�
 import base64
 import datetime
 import glob
+import hashlib
 import html
 import json
 import os
@@ -38,6 +39,14 @@ import vault_sync
 AUDIO_EXTS = (".mp3", ".m4a", ".wav", ".aac", ".ogg", ".flac", ".mp4", ".webm", ".mkv")
 CAPTCHA_PAT = re.compile(r"(recaptcha|hcaptcha|cf-turnstile|challenges\.cloudflare\.com|verify you are human)", re.I)
 STREAM_EXT_PAT = re.compile(r"(\.m3u8|\.mp3|\.m4a|\.aac|\.mp4|\.mpd)(\?|$)", re.I)
+WEBCAST_HOST_PAT = re.compile(
+    r"(summitcast\.com|wsw\.com|webcasts\.com|openexc\.com|openexchange|q4inc\.com|viavid\.com|notified\.com|choruscall|mediasite|on24\.com|lifescievents|gowebcasting|edge\.media-server\.com|quartr)",
+    re.I,
+)
+CONF_ANNOUNCE_PAT = re.compile(
+    r"\b(to\s+present\s+at|participate\s+in|investor\s+conference|healthcare\s+conference|fireside\s+chat|conference\s+call|webcast|r&d\s+day|earnings\s+call)\b",
+    re.I,
+)
 
 
 class CaptchaBlockedError(RuntimeError):
@@ -852,20 +861,23 @@ def finalize_transcript_to_vault_and_desk(
             f"</div>",
         )
 
-    # 3. 同步研究台提案（若是由研究台队列触发，直接更新原 proposals/{job_id} 为 pending 并保留 createdAt）
+    # 3. 同步研究台提案（若是由研究台队列触发，直接更新原 proposals/{job_id} 并保留 createdAt）
     if job_doc and desk_bridge.is_enabled():
-        desk_doc = desk_bridge.get_doc("tickers", ticker, timeout=8) or {}
+        has_ticker = desk_bridge.has_desk_ticker(ticker)
+        desk_doc = desk_bridge.get_doc("tickers", ticker, timeout=8) or {} if has_ticker else {}
         cat_titles = [c.get("title") for c in (desk_doc.get("catalysts") or []) if c.get("title")]
-        prompt = f"""请严格按照《生科标的研究台 genSpec》与【第 0 条严谨无损铁律】，从以下 {ticker} 会议逐字稿中抽取待审核提案 items。
+        prompt = f"""请严格按照《生科标的研究台 genSpec》与【第 0 条严谨无损铁律】，从以下 {ticker} 会议逐字稿（含管理层演讲与分析师 Q&A）中抽取待审核提案 items。
 ⚠️ 铁律：
-1. 每条 item 必须严格使用扁平结构：{{"action":"add","target":"expect.views|expect.insights|sources","reason":"一句话依据","fields":{{...}}}}。
-2. `expect.views` 的 `fields` 精确键名：`cat`（严格匹配：{json.dumps(cat_titles[:6], ensure_ascii=False)}）、`side`（`"公司"`）、`src`（`"公司口径（{conf_title or base_name}）"`）、`date`（`"{event_date}"`）、`venue`、`eff`（数字/门槛预期）、`frame`（定调）、`args`（完整会议口径，保留所有样本量/剂量/时间点/数值）、`safety`、`focus`、`full`（`"是"`）、`url`（`"{dual_pdf_link}"`）。
-3. `expect.insights` 的 `fields` 精确键名：`topic`（仅限 `"医生与患者"|"疗效门槛"|"竞争格局"|"安全与给药"|"商业化"|"管理层可信度"`）、`claim`、`evidence`、`sowhat`（以 `AI 判断：` 开头）、`src`、`date`。
-4. 另附 1 条 `sources`（`fields` 仅含 `"title": "{conf_title or base_name}（双语对照逐字稿）"`, `"url": "{dual_pdf_link}"`）。
-5. 只返回 JSON 对象：{{"items":[...]}}。
+1. 每条 item 必须严格使用扁平结构：{{"action":"add","target":"expect.views|expect.insights|catalysts|warn|sources","reason":"一句话依据","fields":{{...}}}}。
+2. `expect.views` 的 `fields` 精确键名：`cat`（严格匹配现有催化剂：{json.dumps(cat_titles[:6], ensure_ascii=False)}，若为新管线或新催化事件请同时用 `catalysts` 提出新增并用相同事件名）、`side`（`"公司"`）、`src`（`"公司口径（{conf_title or base_name}）"`）、`date`（`"{event_date}"`）、`venue`（会议/炉边谈话形式）、`eff`（量化数据/门槛预期）、`frame`（管理层在抬高还是压低预期）、`args`（完整会议口径，保留所有样本量/剂量/时间点/数值）、`safety`（安全性口径）、`focus`（主持投行分析师提问焦点）、`full`（`"是"`）、`url`（`"{dual_pdf_link}"`）。
+3. `catalysts`（当会上披露了新的时间节点/里程碑或明确时间窗口细化时提取）：`title`, `short`（10字内）, `tier`（`"关键"`/`"观察"`）, `owner`（`"self"`）, `type`（`"临床数据"`/`"临床启动"`/`"监管"`/`"财报"`/`"学术会议"`/`"融资"`/`"合作"`）, `date`（YYYY-MM-DD）, `label`（如 `"2H 2027"`）, `confirmed`（`"yes"`/`"no"`）, `impact`（`"高"`/`"中"`）。
+4. `expect.insights` 的 `fields` 精确键名：`topic`（仅限 `"医生与患者"|"疗效门槛"|"竞争格局"|"安全与给药"|"商业化"|"管理层可信度"`）、`claim`（核心结论）、`evidence`（原文数据证据）、`sowhat`（以 `AI 判断：` 开头，点明预期差与交易含义）、`src`、`date`。
+5. `warn`（仅当管理层明确推迟时间表或弱化原有口径时提取）：`date`（`"{event_date}"`）, `type`（`"时间表推迟"`/`"口径变化"`）, `level`（`"高"`/`"中"`）, `title`, `before`, `after`, `detail`, `url`。
+6. 另附 1 条 `sources`（`fields` 仅含 `"title": "{conf_title or base_name}（双语对照逐字稿）"`, `"url": "{dual_pdf_link}"`）。
+7. 只返回 JSON 对象：{{"items":[...]}}。
 
 【会议逐字稿原文】：
-{transcript_text[:22000]}"""
+{transcript_text[:24000]}"""
         items = [{"action": "add", "target": "sources", "reason": "自动归档 Webcast 双语对照全文 PDF", "fields": {"title": f"{conf_title or base_name}（双语对照逐字稿）", "url": dual_pdf_link}}]
         try:
             raw_json, _ = vault_sync.call_gemini_with_rotation(api_keys, prompt, expect_json=True, deep_thinking=True)
@@ -878,15 +890,30 @@ def finalize_transcript_to_vault_and_desk(
                     default_url=dual_pdf_link,
                 )
                 if cleaned:
-                    items = cleaned[:16]
+                    items = cleaned[:20]
         except Exception:
             pass
-        _update_job_status(
-            job_doc,
-            "pending",
-            f"已完成语音转写与左英右中全文精译（{len(transcript_text)} 字符），请核对以下结构化更新并写入。",
-            extra={"items": items, "source": f"Webcast 语音自动转译 · {conf_title or base_name}"},
-        )
+        if has_ticker:
+            _update_job_status(
+                job_doc,
+                "pending",
+                f"已完成语音转写与左英右中全文精译（{len(transcript_text)} 字符），已提取催化剂、官方口径与预期洞见，请核对写入。",
+                extra={"items": items, "source": f"Webcast 语音自动转译 · {conf_title or base_name}"},
+            )
+        else:
+            desk_bridge.notify_competitor_webcast(
+                ticker, stock.get("company", ticker), conf_title or base_name, summary, dual_pdf_link
+            )
+            _update_job_status(
+                job_doc,
+                "applied",
+                f"已完成语音转写与左英右中全文精译（{len(transcript_text)} 字符），已归档 Google Drive 并通知关联竞品标的。",
+                extra={
+                    "items": items,
+                    "doneAt": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                    "source": f"Webcast 语音自动转译 · {conf_title or base_name}",
+                },
+            )
     else:
         try:
             desk_bridge.sync_vault_doc_to_desk(
@@ -924,8 +951,437 @@ def process_audio_drive_file(
         )
 
 
+def _parse_iso_utc(ts_str):
+    s = str(ts_str or "").strip()
+    if not s:
+        return None
+    try:
+        if s.endswith("Z"):
+            s = s[:-1] + "+00:00"
+        dt = datetime.datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.timezone.utc)
+        return dt.astimezone(datetime.timezone.utc)
+    except Exception:
+        return None
+
+
+def _parse_english_date(text):
+    m = re.search(
+        r"\b(Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t|tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\.?\s+(\d{1,2})(?:st|nd|rd|th)?,?\s+(20[23]\d)\b",
+        str(text or ""),
+        re.I,
+    )
+    if not m:
+        m2 = re.search(r"\b(20[23]\d)-([01]\d)-([0-3]\d)\b", str(text or ""))
+        return m2.group(0) if m2 else ""
+    mon_map = {
+        "jan": 1, "feb": 2, "mar": 3, "apr": 4, "may": 5, "jun": 6,
+        "jul": 7, "aug": 8, "sep": 9, "oct": 10, "nov": 11, "dec": 12,
+    }
+    mon = mon_map.get(m.group(1)[:3].lower())
+    if not mon:
+        return ""
+    try:
+        dt = datetime.date(int(m.group(3)), mon, int(m.group(2)))
+        return dt.strftime("%Y-%m-%d")
+    except Exception:
+        return ""
+
+
+def _build_auto_job_id(sym, event_date, conf_title):
+    key = f"{str(sym).upper().strip()}|{str(event_date).strip()}|{re.sub(r'[^a-z0-9]+', '', str(conf_title).lower())[:36]}"
+    return f"wc_auto_{str(sym).lower().strip()}_{hashlib.sha1(key.encode('utf-8')).hexdigest()[:10]}"
+
+
+def _find_existing_webcast_job(all_props, sym, conf_title, event_date, webcast_url=""):
+    sym_up = str(sym or "").upper().strip()
+    norm_t = re.sub(r"[^a-z0-9\u4e00-\u9fa5]+", "", str(conf_title or "").lower())
+    norm_u = str(webcast_url or "").split("#")[0].strip().lower()
+    for pid, doc in (all_props or {}).items():
+        if str(doc.get("sym") or "").upper().strip() != sym_up:
+            continue
+        st = doc.get("status") or ""
+        if st == "dismissed":
+            continue
+        doc_u = str(doc.get("webcastUrl") or "").split("#")[0].strip().lower()
+        if norm_u and doc_u and norm_u == doc_u:
+            return pid, doc
+        doc_t = re.sub(r"[^a-z0-9\u4e00-\u9fa5]+", "", str(doc.get("confTitle") or "").lower())
+        if doc.get("eventDate") == event_date and norm_t and doc_t and (norm_t[:16] in doc_t or doc_t[:16] in norm_t):
+            return pid, doc
+    return None, None
+
+
+def auto_register_conference_from_event(ev, facts, api_key=""):
+    """
+    通道 A：当实时监测捕获到官方参会/电话会预告（新闻稿/IR 邮件）时，
+    自动抽取所有会议日期、开始时间及直播/重播链接，预约写入 Firestore `proposals`（status='scheduled_webcast'）。
+    """
+    if not desk_bridge.is_enabled() or not ev or not ev.get("is_official"):
+        return 0
+    stock = ev.get("stock") or {}
+    sym = str(stock.get("ticker") or "").upper().strip()
+    if not sym:
+        return 0
+    title_en = str(ev.get("title") or "")
+    cat = str((facts or {}).get("category") or "")
+    body_en = str(ev.get("raw_text") or "")
+    body_cn = str((facts or {}).get("body_cn") or "")
+    if not (CONF_ANNOUNCE_PAT.search(title_en) or cat == "事项预告" or CONF_ANNOUNCE_PAT.search(body_en[:1200])):
+        return 0
+    # 过滤纯财报预览快讯
+    if re.search(r"(?i)\bearnings\s+preview\b", title_en):
+        return 0
+
+    found_urls = [u for u in re.findall(r'https?://[^\s"\'<>]+', body_en) if WEBCAST_HOST_PAT.search(u)]
+    keys = vault_sync.parse_api_keys(api_key) if api_key else []
+    sessions = []
+    if keys:
+        prompt = f"""请从下面 {sym} 官方参会/电话会预告中提取所有演讲、炉边谈话或电话会场次（可能 1-3 场）。
+要求：
+1. 返回 JSON 对象：{{"sessions": [{{"conf_title": "会议英文全称", "event_date": "YYYY-MM-DD", "start_utc": "YYYY-MM-DDTHH:MM:SSZ", "webcast_url": ""}}]}}。
+2. 若原文给出了东部时间（如 8:00 AM EST / 2:30 PM ET），请换算为标准 UTC 时间 `start_utc`（EST=+5h，EDT=+4h）；若仅写了日期未写具体时间，统一将 `start_utc` 设为当日美东 16:30（即 `YYYY-MM-DDT21:30:00Z`）。
+3. 若原文中直接附带了 webcast 链接，填入 `webcast_url`，否则留空 `""`。
+4. 已知原文中出现的媒体链接：{json.dumps(found_urls[:5])}。
+
+【标题】：{title_en}
+【正文】：
+{(body_en or body_cn)[:6000]}"""
+        try:
+            raw_json, _ = vault_sync.call_gemini_with_rotation(keys, prompt, expect_json=True, deep_thinking=False)
+            if raw_json:
+                sessions = (json.loads(raw_json) or {}).get("sessions") or []
+        except Exception as e:
+            print(f"[WARN] Conference session extraction failed for {sym}: {e}")
+
+    if not sessions:
+        fallback_dt = _parse_english_date(title_en + " " + body_en) or datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
+        sessions = [{
+            "conf_title": title_en[:120],
+            "event_date": fallback_dt,
+            "start_utc": f"{fallback_dt}T21:30:00Z",
+            "webcast_url": found_urls[0] if found_urls else "",
+        }]
+
+    try:
+        all_props = desk_bridge.list_collection("proposals", timeout=8)
+    except Exception:
+        all_props = {}
+
+    now_utc = datetime.datetime.now(datetime.timezone.utc)
+    created = 0
+    for ses in sessions[:4]:
+        conf_title = str(ses.get("conf_title") or title_en).strip()[:150]
+        event_date = str(ses.get("event_date") or "").strip()
+        if not re.match(r"^\d{4}-\d{2}-\d{2}$", event_date):
+            continue
+        start_dt = _parse_iso_utc(ses.get("start_utc")) or _parse_iso_utc(f"{event_date}T21:30:00Z")
+        after_dt = start_dt + datetime.timedelta(minutes=75)
+        wurl = str(ses.get("webcast_url") or "").strip()
+        if not wurl and len(found_urls) == 1:
+            wurl = found_urls[0]
+
+        ex_pid, _ = _find_existing_webcast_job(all_props, sym, conf_title, event_date, wurl)
+        if ex_pid:
+            continue
+
+        pid = _build_auto_job_id(sym, event_date, conf_title)
+        if pid in all_props:
+            continue
+
+        ready_now = bool(wurl and now_utc >= after_dt)
+        doc = {
+            "sym": sym,
+            "status": "queued_webcast" if ready_now else "scheduled_webcast",
+            "webcastUrl": wurl,
+            "confTitle": conf_title,
+            "eventDate": event_date,
+            "scheduledAfterUtc": after_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "irUrl": str(stock.get("ir_url") or ""),
+            "announcementUrl": str(ev.get("url") or ""),
+            "autoDiscovered": True,
+            "retryCount": 0,
+            "source": f"官网/公告自动预约 · {conf_title}",
+            "summary": (
+                "会后重播窗口已到，即将自动抓流转写…"
+                if ready_now
+                else f"已自动监测到参会预告，将在 {after_dt.strftime('%Y-%m-%d %H:%M')} UTC（约会后 75 分钟）自动前往官网获取 Webcast 链接并转译。"
+            ),
+            "items": [],
+            "createdAt": now_utc.isoformat(),
+        }
+        desk_bridge.patch_doc("proposals", pid, doc, timeout=8)
+        all_props[pid] = doc
+        created += 1
+        print(f"[INFO] Auto-scheduled Webcast [{doc['status']}] for {sym}: {conf_title} ({event_date})")
+    return created
+
+
+def _discover_ir_webcasts_with_playwright(ir_url, max_wait=25):
+    """使用无头 Chromium 访问公司官网 IR Events & Presentations 页，提取外部 Webcast 链接及标题/日期。"""
+    if not ir_url:
+        return []
+    _ensure_playwright_chromium()
+    from playwright.sync_api import sync_playwright
+
+    parsed = urllib.parse.urlparse(ir_url)
+    base = f"{parsed.scheme or 'https'}://{parsed.netloc}"
+    found = []
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        ctx = browser.new_context(
+            user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        )
+        page = ctx.new_page()
+        visited = set()
+        candidates = [ir_url] if any(k in ir_url.lower() for k in ("event", "present", "webcast")) else []
+        candidates.extend([
+            base,
+            f"{base}/events-and-presentations",
+            f"{base}/news-events/events-presentations",
+            f"{base}/news-and-events/events-and-presentations",
+            f"{base}/events/default.aspx",
+            f"{base}/events-and-presentations/default.aspx",
+        ])
+
+        try:
+            # 先访问首页/IR页，动态发现真实的 Events & Presentations 导航链接
+            try:
+                page.goto(base, wait_until="domcontentloaded", timeout=20000)
+                page.wait_for_timeout(1500)
+                if not CAPTCHA_PAT.search(page.content()):
+                    nav_hrefs = page.evaluate("""() => {
+                        return [...document.querySelectorAll('a[href]')]
+                            .filter(a => /event|present|webcast/i.test((a.innerText||'') + ' ' + (a.getAttribute('href')||'')))
+                            .map(a => a.href)
+                            .filter(u => /^https?:/i.test(u) && !/email-alert|ical|mailto/i.test(u));
+                    }""")
+                    for nh in reversed(nav_hrefs[:6]):
+                        if nh.startswith(base) and nh not in candidates:
+                            candidates.insert(0, nh)
+            except Exception:
+                pass
+
+            for target in candidates[:5]:
+                if target in visited:
+                    continue
+                visited.add(target)
+                try:
+                    page.goto(target, wait_until="domcontentloaded", timeout=20000)
+                    page.wait_for_timeout(1800)
+                    if CAPTCHA_PAT.search(page.content()):
+                        print(f"[INFO] CAPTCHA detected on IR page {target}, skipping safely.")
+                        break
+                    items = page.evaluate("""() => {
+                        const out = [];
+                        document.querySelectorAll('a[href]').forEach(a => {
+                            const href = a.href || '';
+                            const text = (a.innerText || '').trim();
+                            const container = a.closest('article, li, tr, .event-item, .views-row, .module_item, div') || a.parentElement;
+                            const ctxText = (container ? container.innerText : text).replace(/\\s+/g, ' ').trim().slice(0, 320);
+                            out.push({href, text, ctxText});
+                        });
+                        return out;
+                    }""")
+                    page_hits = []
+                    for it in items:
+                        href = it.get("href") or ""
+                        if WEBCAST_HOST_PAT.search(href) or STREAM_EXT_PAT.search(href):
+                            page_hits.append({
+                                "url": href,
+                                "linkText": it.get("text") or "",
+                                "context": it.get("ctxText") or "",
+                                "date": _parse_english_date(it.get("ctxText") or ""),
+                            })
+                    if page_hits:
+                        found.extend(page_hits)
+                        break
+                except Exception:
+                    continue
+        finally:
+            browser.close()
+
+    dedup = []
+    seen = set()
+    for it in found:
+        if it["url"] not in seen:
+            seen.add(it["url"])
+            dedup.append(it)
+    return dedup
+
+
+def promote_and_sweep_ir_webcasts(portfolio, all_props, deadline=None):
+    """
+    通道 B：
+    1. 将已到会后时间窗的 `scheduled_webcast` 自动从官网 IR 抓取真实播放链接并晋升为 `queued_webcast`；
+    2. 每 6 小时轮巡一次持仓官网 Events & Presentations 页，兜底发现未发公告但直接在官网挂出的近期会议。
+    """
+    if not desk_bridge.is_enabled():
+        return 0
+    now_utc = datetime.datetime.now(datetime.timezone.utc)
+    portfolio_map = {str(s["ticker"]).upper(): s for s in portfolio}
+    promoted = 0
+
+    # 1. 到点预约单定向取链与晋升
+    for pid, doc in list(all_props.items()):
+        if deadline and deadline - time.time() < 260:
+            break
+        if doc.get("status") != "scheduled_webcast":
+            continue
+        after_dt = _parse_iso_utc(doc.get("scheduledAfterUtc")) or now_utc
+        if now_utc < after_dt:
+            continue
+
+        sym = str(doc.get("sym") or "").upper().strip()
+        wurl = str(doc.get("webcastUrl") or "").strip()
+        conf_title = str(doc.get("confTitle") or "").strip()
+        event_date = str(doc.get("eventDate") or "").strip()
+        retries = int(doc.get("retryCount") or 0)
+        stock = portfolio_map.get(sym) or {}
+        ir_url = str(doc.get("irUrl") or stock.get("ir_url") or "").strip()
+
+        if not wurl and ir_url:
+            try:
+                ir_hits = _discover_ir_webcasts_with_playwright(ir_url)
+                # 优先按日期匹配，其次按会议关键词匹配
+                best_url = ""
+                kw_tokens = [w.lower() for w in re.findall(r"[A-Za-z]{4,}", conf_title) if w.lower() not in ("global", "healthcare", "conference", "annual", "investor")]
+                for h in ir_hits:
+                    if event_date and h.get("date") == event_date:
+                        best_url = h["url"]
+                        break
+                    ctx_low = (h.get("context") or "").lower()
+                    if kw_tokens and any(k in ctx_low for k in kw_tokens):
+                        best_url = h["url"]
+                        break
+                if not best_url and ir_hits:
+                    best_url = ir_hits[0]["url"]
+                wurl = best_url
+            except Exception as e:
+                print(f"[WARN] IR webcast discovery failed for {sym}: {e}")
+
+        payload = {k: v for k, v in doc.items() if k != "id"}
+        if wurl:
+            payload["webcastUrl"] = wurl
+            payload["status"] = "queued_webcast"
+            payload["summary"] = "已自动从官网捕获 Webcast 链接，正在排队抓流转写…"
+            desk_bridge.patch_doc("proposals", pid, payload, timeout=8)
+            doc.update(payload)
+            promoted += 1
+            print(f"[INFO] Promoted scheduled_webcast -> queued_webcast for {sym}: {wurl}")
+        elif retries < 5:
+            next_dt = now_utc + datetime.timedelta(hours=3)
+            payload["retryCount"] = retries + 1
+            payload["scheduledAfterUtc"] = next_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+            payload["summary"] = f"官网暂未放出重播链接，将于 {next_dt.strftime('%m-%d %H:%M')} UTC 自动重试（第 {retries + 1}/5 次）…"
+            desk_bridge.patch_doc("proposals", pid, payload, timeout=8)
+            doc.update(payload)
+        else:
+            payload["status"] = "webcast_error"
+            payload["summary"] = f"会后多次巡检均未在官网检测到可用 Webcast 链接，可手动粘贴链接重试或拖入 Google Drive「{sym}/01_公司内部官方口径」。"
+            desk_bridge.patch_doc("proposals", pid, payload, timeout=8)
+            doc.update(payload)
+
+    # 2. 每 6 小时全持仓官网 Events & Presentations 兜底轮巡（仅在周期剩余时间 >= 420s 时执行）
+    if deadline and deadline - time.time() < 420:
+        return promoted
+
+    try:
+        watcher = desk_bridge.get_doc("macro", "webcast_watcher", timeout=6) or {}
+    except Exception:
+        watcher = {}
+
+    last_sweep = _parse_iso_utc(watcher.get("updatedAt"))
+    if last_sweep and (now_utc - last_sweep).total_seconds() < 6 * 3600:
+        return promoted
+
+    # 对持仓去重（保留首次出现的 ir_url）
+    uniq_stocks = []
+    seen_sym = set()
+    for s in portfolio:
+        tk = str(s.get("ticker") or "").upper().strip()
+        if tk and tk not in seen_sym and s.get("ir_url") and tk != "GENSCI":
+            seen_sym.add(tk)
+            uniq_stocks.append(s)
+
+    if not uniq_stocks:
+        return promoted
+
+    cursor = int(watcher.get("cursor") or 0) % len(uniq_stocks)
+    seen_urls = set(watcher.get("seenUrls") or [])
+    batch = [uniq_stocks[(cursor + i) % len(uniq_stocks)] for i in range(min(3, len(uniq_stocks)))]
+    min_date = (now_utc - datetime.timedelta(days=10)).strftime("%Y-%m-%d")
+    max_date = (now_utc + datetime.timedelta(days=30)).strftime("%Y-%m-%d")
+
+    for s in batch:
+        if deadline and deadline - time.time() < 350:
+            break
+        sym = str(s["ticker"]).upper()
+        try:
+            hits = _discover_ir_webcasts_with_playwright(s["ir_url"])
+            for h in hits[:4]:
+                u = h["url"]
+                dt_str = h.get("date") or ""
+                if u in seen_urls:
+                    continue
+                if dt_str and (dt_str < min_date or dt_str > max_date):
+                    seen_urls.add(u)
+                    continue
+                if not dt_str:
+                    continue
+                seen_urls.add(u)
+                conf_title = (h.get("context") or f"{sym} Webcast")[:110]
+                ex_pid, _ = _find_existing_webcast_job(all_props, sym, conf_title, dt_str, u)
+                if ex_pid:
+                    continue
+                pid = _build_auto_job_id(sym, dt_str, conf_title)
+                if pid in all_props:
+                    continue
+                start_dt = _parse_iso_utc(f"{dt_str}T21:30:00Z")
+                after_dt = start_dt + datetime.timedelta(minutes=75)
+                ready_now = now_utc >= after_dt
+                doc = {
+                    "sym": sym,
+                    "status": "queued_webcast" if ready_now else "scheduled_webcast",
+                    "webcastUrl": u,
+                    "confTitle": conf_title,
+                    "eventDate": dt_str,
+                    "scheduledAfterUtc": after_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "irUrl": s["ir_url"],
+                    "autoDiscovered": True,
+                    "retryCount": 0,
+                    "source": f"官网 Events 巡检发现 · {conf_title[:60]}",
+                    "summary": (
+                        "官网发现近期会议重播链接，即将自动转写…"
+                        if ready_now
+                        else f"官网巡检发现预告，将在 {after_dt.strftime('%Y-%m-%d %H:%M')} UTC 自动转写。"
+                    ),
+                    "items": [],
+                    "createdAt": now_utc.isoformat(),
+                }
+                desk_bridge.patch_doc("proposals", pid, doc, timeout=8)
+                all_props[pid] = doc
+                promoted += 1
+        except Exception as e:
+            print(f"[WARN] IR periodic sweep failed for {sym}: {e}")
+
+    new_watcher = {
+        "updatedAt": now_utc.isoformat(),
+        "cursor": (cursor + len(batch)) % len(uniq_stocks),
+        "seenUrls": list(seen_urls)[-400:],
+    }
+    try:
+        desk_bridge.patch_doc("macro", "webcast_watcher", new_watcher, timeout=8)
+    except Exception as e:
+        print(f"[WARN] Failed saving macro/webcast_watcher: {e}")
+
+    return promoted
+
+
 def process_queued_desk_webcasts(access_token, config, portfolio, send_pushplus_fn=None, deadline=None):
-    """入口 A：轮询研究台 Firestore proposals 中 status=='queued_webcast' 的队列任务。"""
+    """入口 A：巡检官网预约单晋升 + 轮询研究台 Firestore proposals 中 status=='queued_webcast' 的队列任务。"""
     if not desk_bridge.is_enabled():
         return 0
     if deadline and deadline - time.time() < 270:
@@ -936,6 +1392,11 @@ def process_queued_desk_webcasts(access_token, config, portfolio, send_pushplus_
     except Exception as e:
         print(f"[WARN] Failed listing webcast queue: {e}")
         return 0
+
+    try:
+        promote_and_sweep_ir_webcasts(portfolio, all_props, deadline=deadline)
+    except Exception as pe:
+        print(f"[WARN] promote_and_sweep_ir_webcasts skipped: {pe}")
 
     queued = []
     for pid, pdoc in all_props.items():
@@ -997,10 +1458,20 @@ def process_queued_desk_webcasts(access_token, config, portfolio, send_pushplus_
                 f"受限于真人验证码：{ce} 请在浏览器保存音频文件（.mp3/.m4a/.mp4）直接拖入 Google Drive「{sym}/01_公司内部官方口径」文件夹，云端会自动完成转写与翻译。",
             )
         except Exception as e:
-            _update_job_status(
-                job,
-                "webcast_error",
-                f"自动抓流或转写失败：{str(e)[:280]}。可将音频保存后拖入 Google Drive「{sym}/01_公司内部官方口径」兜底转译。",
-            )
+            retries = int(job.get("retryCount") or 0)
+            if job.get("autoDiscovered") and retries < 5:
+                next_dt = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=3)
+                _update_job_status(
+                    job,
+                    "scheduled_webcast",
+                    f"重播流暂未开放（{str(e)[:120]}），将于 {next_dt.strftime('%m-%d %H:%M')} UTC 自动重试（第 {retries + 1}/5 次）…",
+                    extra={"retryCount": retries + 1, "scheduledAfterUtc": next_dt.strftime("%Y-%m-%dT%H:%M:%SZ")},
+                )
+            else:
+                _update_job_status(
+                    job,
+                    "webcast_error",
+                    f"自动抓流或转写失败：{str(e)[:280]}。可将音频保存后拖入 Google Drive「{sym}/01_公司内部官方口径」兜底转译。",
+                )
 
     return processed
