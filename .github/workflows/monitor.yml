@@ -24,7 +24,7 @@ jobs:
           python-version: '3.12'
 
       - name: Install lightweight dependencies
-        run: pip install --quiet pypdf pymupdf yt-dlp playwright
+        run: pip install --quiet pypdf pymupdf yt-dlp playwright imageio-ffmpeg
 
       - name: Run Real-Time SEC, Gmail IMAP, Media & Vault Sync
         timeout-minutes: 16

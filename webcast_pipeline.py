@@ -89,11 +89,24 @@ def _ffmpeg_bin():
     exe = shutil.which("ffmpeg")
     if exe:
         return exe
+    try:
+        import imageio_ffmpeg
+        exe = imageio_ffmpeg.get_ffmpeg_exe()
+        if exe and os.path.exists(exe):
+            return exe
+    except Exception:
+        pass
+    # 兜底查找 Playwright 自带 ffmpeg
+    pw_cache = os.path.expanduser("~/.cache/ms-playwright")
+    for pat in ("ffmpeg-*/ffmpeg-linux", "ffmpeg-*/ffmpeg-win64.exe", "ffmpeg-*/ffmpeg-mac"):
+        matches = glob.glob(os.path.join(pw_cache, pat))
+        if matches and os.path.exists(matches[0]):
+            return matches[0]
     raise RuntimeError("系统未安装 ffmpeg，无法处理音频流")
 
 
-def _slice_audio_to_m4a_chunks(src_media_path, out_dir, segment_seconds=900):
-    """用 ffmpeg 将任意音频/流转为 16kHz 单声道 48kbps .m4a 并按 15 分钟切片。"""
+def _slice_audio_to_m4a_chunks(src_media_path, out_dir, segment_seconds=600):
+    """用 ffmpeg 将任意音频/流转为 16kHz 单声道 48kbps .m4a 并按 10 分钟切片。"""
     ff = _ffmpeg_bin()
     pattern = os.path.join(out_dir, "chunk_%03d.m4a")
     cmd = [
@@ -112,6 +125,40 @@ def _slice_audio_to_m4a_chunks(src_media_path, out_dir, segment_seconds=900):
     return chunks
 
 
+def _download_stream_fast(stream_url, headers, out_dir, stem="stream_audio"):
+    """优先使用 yt-dlp 并发只拉纯音频流，失败时再用 ffmpeg -map 0:a:0 兜底。"""
+    ff = _ffmpeg_bin()
+    try:
+        import yt_dlp
+        out_tmpl = os.path.join(out_dir, f"{stem}.%(ext)s")
+        opts = {
+            "format": "bestaudio/best",
+            "outtmpl": out_tmpl,
+            "ffmpeg_location": os.path.dirname(ff),
+            "concurrent_fragment_downloads": 8,
+            "quiet": True,
+            "no_warnings": True,
+            "noplaylist": True,
+            "socket_timeout": 20,
+            "http_headers": headers or {},
+        }
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            ydl.extract_info(stream_url, download=True)
+        files = [
+            f for f in glob.glob(os.path.join(out_dir, f"{stem}.*"))
+            if not f.endswith((".part", ".ytdl")) and os.path.getsize(f) > 10000
+        ]
+        if files:
+            return files[0]
+    except Exception as e:
+        print(f"[INFO] yt-dlp direct stream download fallback to ffmpeg: {e}")
+
+    raw_out = os.path.join(out_dir, f"{stem}.m4a")
+    if _download_stream_with_ffmpeg(stream_url, headers or {}, raw_out):
+        return raw_out
+    return None
+
+
 def _download_stream_with_ffmpeg(stream_url, headers, out_path):
     ff = _ffmpeg_bin()
     hdr_lines = []
@@ -119,12 +166,146 @@ def _download_stream_with_ffmpeg(stream_url, headers, out_path):
         v = headers.get(k) or headers.get(k.lower())
         if v:
             hdr_lines.append(f"{k}: {v}")
-    cmd = [ff, "-y"]
+    cmd = [ff, "-y", "-rw_timeout", "15000000"]
     if hdr_lines:
         cmd += ["-headers", "\r\n".join(hdr_lines) + "\r\n"]
-    cmd += ["-i", stream_url, "-vn", "-ac", "1", "-ar", "16000", "-c:a", "aac", "-b:a", "48k", out_path]
+    cmd += ["-i", stream_url, "-vn", "-map", "0:a:0?", "-ac", "1", "-ar", "16000", "-c:a", "aac", "-b:a", "48k", out_path]
     res = subprocess.run(cmd, capture_output=True, text=True, timeout=240)
     return res.returncode == 0 and os.path.exists(out_path) and os.path.getsize(out_path) > 10000
+
+
+def _try_summitcast_direct(webcast_url, out_dir, config=None):
+    """
+    SummitCast (wsw.com / Jefferies 等投行大会) 原生 API 快通：
+    自动完成 CSRF + 访客登记 + 优先抽取 `clipped_hls_manifest_url`（避免误抓数小时全天会场流），
+    并用 yt-dlp/ffmpeg 高速仅拉取纯音轨。失败时平滑返回 (None, "") 回退 Playwright。
+    """
+    parsed = urllib.parse.urlparse(webcast_url)
+    if "summitcast.com" not in (parsed.netloc or "").lower():
+        return None, ""
+    m = re.match(r"^/view/([^/]+)(?:/([^/?#]+))?", parsed.path or "")
+    if not m:
+        return None, ""
+    event_id = m.group(1)
+    seg2 = m.group(2) or ""
+    qs = urllib.parse.parse_qs(parsed.query or "")
+    session_id = (qs.get("session_id") or [""])[0] or (seg2 if seg2 and seg2 != "guest_book" else "")
+    if not event_id or not session_id:
+        return None, ""
+
+    import http.cookiejar
+    cj = http.cookiejar.CookieJar()
+    opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj))
+    base_url = f"{parsed.scheme or 'https'}://{parsed.netloc}"
+
+    def _sc_req(path, method="GET", payload=None, token=None, csrf=None):
+        hdrs = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            "Accept": "application/json",
+            "Authorization": f"Bearer {token or 'null'}",
+            "Referer": webcast_url,
+            "Origin": base_url,
+        }
+        if csrf:
+            hdrs["X-CSRF-Token"] = csrf
+        data = None
+        if payload is not None:
+            data = json.dumps(payload).encode("utf-8")
+            hdrs["Content-Type"] = "application/json"
+        req = urllib.request.Request(f"{base_url}{path}", data=data, headers=hdrs, method=method)
+        with opener.open(req, timeout=15) as r:
+            raw = r.read().decode("utf-8", errors="ignore")
+            return json.loads(raw) if raw else {}
+
+    try:
+        csrf_res = _sc_req("/api/csrf/token")
+        csrf_token = (csrf_res.get("data") or {}).get("csrf_token") or ""
+        for ck in cj:
+            if ck.name == "csrf-token" and not csrf_token:
+                csrf_token = ck.value
+
+        ev_res = _sc_req(f"/api/event/get_by_id/{event_id}")
+        ev_data = ev_res.get("data") or {}
+        sess_res = _sc_req(f"/api/session/get_by_id/{session_id}")
+        sess_data = sess_res.get("data") or {}
+
+        event_name = str(ev_data.get("name") or (sess_data.get("event") or {}).get("name") or "").strip()
+        sess_title = str(sess_data.get("title") or "").strip()
+        detected_title = event_name
+        if sess_title and sess_title.lower() not in event_name.lower():
+            detected_title = f"{event_name} — {sess_title}".strip(" —") if event_name else sess_title
+
+        if sess_data.get("webcast_enabled") is False:
+            raise RuntimeError("该 SummitCast 场次尚未开放 Webcast 播放")
+        if sess_data.get("meetmax_access_only") is True:
+            raise RuntimeError("该 SummitCast 场次仅限 MeetMax 参会者访问")
+
+        auth_sess = {}
+        stream_url = (
+            sess_data.get("clipped_hls_manifest_url")
+            or sess_data.get("hls_manifest_url")
+            or (sess_data.get("play_video") or {}).get("clipped_hls_manifest_url")
+            or (sess_data.get("play_video") or {}).get("hls_manifest_url")
+        )
+        if not stream_url:
+            vcode = ""
+            token = ""
+            if ev_data.get("viewer_verification_required"):
+                v_res = _sc_req(
+                    "/api/viewer/verify_email",
+                    method="POST",
+                    payload={"event_id": event_id, "session_id": session_id, "email": "neo664939@gmail.com"},
+                    csrf=csrf_token,
+                )
+                token = v_res.get("access_token") or (v_res.get("data") or {}).get("access_token") or ""
+                if not token:
+                    vcode = _fetch_summitcast_verification_code(config)
+
+            if not token:
+                reg_payload = {
+                    "event_id": event_id,
+                    "first": "Research",
+                    "last": "Desk",
+                    "company": "Biotech Research",
+                    "email": "neo664939@gmail.com",
+                }
+                if vcode:
+                    reg_payload["verification_code"] = vcode
+                reg_res = _sc_req(
+                    f"/api/viewer?session_id={urllib.parse.quote(session_id)}",
+                    method="POST",
+                    payload=reg_payload,
+                    csrf=csrf_token,
+                )
+                token = reg_res.get("access_token") or (reg_res.get("data") or {}).get("access_token") or ""
+
+            if token:
+                auth_sess = (_sc_req(f"/api/session/get_by_id/{session_id}", token=token)).get("data") or {}
+                stream_url = (
+                    auth_sess.get("clipped_hls_manifest_url")
+                    or auth_sess.get("hls_manifest_url")
+                    or (auth_sess.get("play_video") or {}).get("clipped_hls_manifest_url")
+                    or (auth_sess.get("play_video") or {}).get("hls_manifest_url")
+                )
+                if not stream_url:
+                    vid_res = (_sc_req(f"/api/video/session/{session_id}?session_id={urllib.parse.quote(session_id)}", token=token)).get("data") or {}
+                    items = vid_res.get("items") if isinstance(vid_res, dict) else []
+                    for it in (items or []):
+                        u = it.get("clipped_hls_manifest_url") or it.get("hls_manifest_url")
+                        if u:
+                            stream_url = u
+                            break
+
+        if stream_url:
+            print(f"[INFO] SummitCast direct API resolved stream ({'clipped' if 'clipped' in str(stream_url) or auth_sess.get('clipped_hls_manifest_url') == stream_url else 'hls'}): {stream_url}")
+            raw_file = _download_stream_fast(stream_url, {"Referer": f"{base_url}/"}, out_dir, stem="summitcast_audio")
+            if raw_file:
+                return raw_file, detected_title
+    except RuntimeError:
+        raise
+    except Exception as e:
+        print(f"[INFO] SummitCast direct API fallback to Playwright: {e}")
+    return None, ""
 
 
 def _try_ytdlp(url, out_dir):
@@ -256,17 +437,24 @@ def _capture_with_playwright(webcast_url, out_dir, config=None):
         def on_req(req):
             u = req.url
             if STREAM_EXT_PAT.search(u):
-                captured.append((u, dict(req.headers)))
+                captured.append((2, u, dict(req.headers)))
 
         def on_resp(resp):
             ct = (resp.headers.get("content-type") or "").lower()
             if any(k in ct for k in ("mpegurl", "audio/", "video/mp4", "octet-stream")) and STREAM_EXT_PAT.search(resp.url):
-                captured.append((resp.url, dict(resp.request.headers)))
+                captured.append((2, resp.url, dict(resp.request.headers)))
             elif "application/json" in ct and any(k in resp.url.lower() for k in ("video", "stream", "session", "media")):
                 try:
                     txt = resp.text()
+                    data_obj = json.loads(txt)
+                    d = data_obj.get("data") if isinstance(data_obj, dict) else None
+                    if isinstance(d, dict):
+                        if d.get("clipped_hls_manifest_url"):
+                            captured.append((0, d["clipped_hls_manifest_url"], {"Referer": page.url}))
+                        if d.get("hls_manifest_url"):
+                            captured.append((1, d["hls_manifest_url"], {"Referer": page.url}))
                     for m in re.finditer(r'https?://[^\s"\'<>]+(?:\.m3u8|\.mp3|\.m4a|\.mp4)[^\s"\'<>]*', txt, re.I):
-                        captured.append((m.group(0), {"Referer": page.url}))
+                        captured.append((2, m.group(0), {"Referer": page.url}))
                 except Exception:
                     pass
 
@@ -336,9 +524,9 @@ def _capture_with_playwright(webcast_url, out_dir, config=None):
             }""")
             for u in dom_urls:
                 if STREAM_EXT_PAT.search(u):
-                    captured.append((u, {"Referer": page.url}))
+                    captured.append((2, u, {"Referer": page.url}))
             for m in re.finditer(r'https?://[^\s"\'<>]+(?:\.m3u8|\.mp3|\.m4a|\.mp4)[^\s"\'<>]*', page.content(), re.I):
-                captured.append((m.group(0), {"Referer": page.url}))
+                captured.append((2, m.group(0), {"Referer": page.url}))
 
         cookies = ctx.cookies()
         cookie_hdr = "; ".join(f"{c['name']}={c['value']}" for c in cookies)
@@ -346,18 +534,16 @@ def _capture_with_playwright(webcast_url, out_dir, config=None):
             page_title = (page.title() or "").strip()
         browser.close()
 
-    # 优先选择 .m3u8 / .mp3 / .m4a
+    # 优先选择 clipped_hls_manifest_url -> .m3u8 -> .mp3/.m4a
     def _rank(item):
-        u = item[0].lower()
-        if ".m3u8" in u:
-            return 0
-        if ".mp3" in u or ".m4a" in u:
-            return 1
-        return 2
+        prio, u, _ = item
+        ul = u.lower()
+        sub = 0 if ".m3u8" in ul or "stream.mux.com/" in ul else (1 if ".mp3" in ul or ".m4a" in ul else 2)
+        return (prio, sub)
 
     seen = set()
     ordered = []
-    for u, hdr in sorted(captured, key=_rank):
+    for _prio, u, hdr in sorted(captured, key=_rank):
         if u not in seen:
             seen.add(u)
             if cookie_hdr and "Cookie" not in hdr and "cookie" not in hdr:
@@ -365,22 +551,23 @@ def _capture_with_playwright(webcast_url, out_dir, config=None):
             ordered.append((u, hdr))
 
     for stream_url, hdr in ordered[:5]:
-        raw_out = os.path.join(out_dir, "captured_audio.m4a")
-        if _download_stream_with_ffmpeg(stream_url, hdr, raw_out):
+        raw_out = _download_stream_fast(stream_url, hdr, out_dir, stem="captured_audio")
+        if raw_out:
             return raw_out, page_title
 
     raise RuntimeError("未能从该 Webcast 页面拦截到可下载的音频流，建议用浏览器保存音频后拖入 Google Drive 文件夹。")
 
 
 def download_and_slice_webcast(webcast_url, work_dir, config=None):
-    """下载任意 Webcast 音频并按 15 分钟切片，返回 (chunk_paths, detected_title)。"""
+    """下载任意 Webcast 音频并按 10 分钟切片，返回 (chunk_paths, detected_title)。"""
     raw_file = None
     title = ""
 
     if STREAM_EXT_PAT.search(webcast_url):
-        cand = os.path.join(work_dir, "direct_audio.m4a")
-        if _download_stream_with_ffmpeg(webcast_url, {}, cand):
-            raw_file = cand
+        raw_file = _download_stream_fast(webcast_url, {}, work_dir, stem="direct_audio")
+
+    if not raw_file:
+        raw_file, title = _try_summitcast_direct(webcast_url, work_dir, config=config)
 
     if not raw_file:
         raw_file, title = _try_ytdlp(webcast_url, work_dir)
@@ -388,7 +575,7 @@ def download_and_slice_webcast(webcast_url, work_dir, config=None):
     if not raw_file:
         raw_file, title = _capture_with_playwright(webcast_url, work_dir, config=config)
 
-    chunks = _slice_audio_to_m4a_chunks(raw_file, work_dir, segment_seconds=900)
+    chunks = _slice_audio_to_m4a_chunks(raw_file, work_dir, segment_seconds=600)
     return chunks, title
 
 
@@ -462,14 +649,24 @@ def _gemini_file_api_transcribe(api_key, chunk_path, prompt):
                 break
             time.sleep(2)
 
-        gen_url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash:generateContent?key={urllib.parse.quote(api_key)}"
-        payload = {
-            "contents": [{"parts": [{"fileData": {"mimeType": "audio/mp4", "fileUri": file_uri}}, {"text": prompt}]}],
-            "generationConfig": {"temperature": 0.1, "maxOutputTokens": 8192},
-        }
-        res = vault_sync.http_json(gen_url, method="POST", payload=payload, timeout=180)
-        parts = (((res.get("candidates") or [{}])[0].get("content") or {}).get("parts") or [])
-        return "\n".join(p.get("text", "") for p in parts).strip()
+        last_err = None
+        for model in vault_sync.VAULT_MODELS[:3]:
+            try:
+                gen_url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={urllib.parse.quote(api_key)}"
+                payload = {
+                    "contents": [{"parts": [{"fileData": {"mimeType": "audio/mp4", "fileUri": file_uri}}, {"text": prompt}]}],
+                    "generationConfig": {"temperature": 0.1, "maxOutputTokens": 8192},
+                }
+                res = vault_sync.http_json(gen_url, method="POST", payload=payload, timeout=180)
+                parts = (((res.get("candidates") or [{}])[0].get("content") or {}).get("parts") or [])
+                txt = "\n".join(p.get("text", "") for p in parts).strip()
+                if txt:
+                    return txt
+            except Exception as e:
+                last_err = e
+        if last_err:
+            raise last_err
+        return ""
     finally:
         try:
             del_req = urllib.request.Request(
@@ -710,7 +907,7 @@ def process_audio_drive_file(
         in_path = os.path.join(tmpdir, fname)
         with open(in_path, "wb") as f:
             f.write(audio_bytes)
-        chunks = _slice_audio_to_m4a_chunks(in_path, tmpdir, segment_seconds=900)
+        chunks = _slice_audio_to_m4a_chunks(in_path, tmpdir, segment_seconds=600)
         transcript_text = transcribe_audio_chunks(chunks, stock, desk_doc, api_keys)
         if not transcript_text or len(transcript_text) < 100:
             raise RuntimeError("音频转写结果为空或过短")
@@ -724,7 +921,7 @@ def process_queued_desk_webcasts(access_token, config, portfolio, send_pushplus_
     """入口 A：轮询研究台 Firestore proposals 中 status=='queued_webcast' 的队列任务。"""
     if not desk_bridge.is_enabled():
         return 0
-    if deadline and deadline - time.time() < 180:
+    if deadline and deadline - time.time() < 270:
         return 0
 
     try:
@@ -769,7 +966,8 @@ def process_queued_desk_webcasts(access_token, config, portfolio, send_pushplus_
                 _update_job_status(
                     job,
                     "transcribing",
-                    f"已抓取音频并切分为 {len(chunks)} 段（每段 15 分钟），正在调用 Gemini 原生听音转写完整英文逐字稿…",
+                    f"已抓取音频并切分为 {len(chunks)} 段（每段 10 分钟），正在调用 Gemini 原生听音转写完整英文逐字稿…",
+                    extra={"confTitle": final_title},
                 )
                 transcript_text = transcribe_audio_chunks(chunks, stock, desk_doc, api_keys)
                 if not transcript_text or len(transcript_text) < 120:

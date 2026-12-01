@@ -2542,7 +2542,7 @@ def main(duration_minutes=0):
                         )
                     except Exception as ve:
                         print(f"[WARN] Periodic vault sync check error: {ve}")
-                    if time.time() < end_time - 240:
+                    if time.time() < end_time - 330:
                         try:
                             import webcast_pipeline
                             webcast_pipeline.process_queued_desk_webcasts(
