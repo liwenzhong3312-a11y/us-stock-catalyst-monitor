@@ -557,11 +557,23 @@ def _sanitize_insight_fields(f, cat_fallback="", default_date="", default_src=""
         out["src"] = default_src
     if default_date and not out.get("date"):
         out["date"] = default_date
+    if out.get("atUtc") and not re.match(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2})?Z$", str(out["atUtc"]).strip()):
+        out.pop("atUtc", None)
+    if "timePlan" in out:
+        valid_tp = []
+        for ln in (out["timePlan"] if isinstance(out["timePlan"], list) else []):
+            parts = [p.strip() for p in re.split(r"[|｜]", str(ln or ""))]
+            if len(parts) >= 2 and re.match(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2})?Z$", parts[1]):
+                valid_tp.append(" | ".join(parts[:3]))
+        if valid_tp:
+            out["timePlan"] = valid_tp
+        else:
+            out.pop("timePlan", None)
     return out
 
 
 def _sanitize_catalyst_fields(f, default_date=""):
-    allowed = {"title", "short", "tier", "owner", "who", "type", "date", "label", "confirmed", "impact"}
+    allowed = {"title", "short", "tier", "owner", "who", "type", "date", "label", "confirmed", "impact", "atUtc", "timePlan"}
     out = {k: v for k, v in (f or {}).items() if k in allowed and v not in (None, "")}
     if not out.get("title"):
         return {}
@@ -581,6 +593,18 @@ def _sanitize_catalyst_fields(f, default_date=""):
         out["impact"] = "高"
     if default_date and not out.get("date"):
         out["date"] = default_date
+    if out.get("atUtc") and not re.match(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2})?Z$", str(out["atUtc"]).strip()):
+        out.pop("atUtc", None)
+    if "timePlan" in out:
+        valid_tp = []
+        for ln in (out["timePlan"] if isinstance(out["timePlan"], list) else []):
+            parts = [p.strip() for p in re.split(r"[|｜]", str(ln or ""))]
+            if len(parts) >= 2 and re.match(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2})?Z$", parts[1]):
+                valid_tp.append(" | ".join(parts[:3]))
+        if valid_tp:
+            out["timePlan"] = valid_tp
+        else:
+            out.pop("timePlan", None)
     return out
 
 
@@ -838,8 +862,9 @@ def _auto_link_catalyst_from_official_event(tk, t_doc, ev, facts, call_gemini_fn
 ⚠️ 规则：
 1. 仅当公告**明确给出了**某个既有催化剂的具体会议展示日期、数据读出日期、电话会日期或新的官方时间窗口时，才输出更新对象；若只是泛泛提及或完全无关，返回 `{{"updates":[]}}`。
 2. 绝对禁止修改或重命名原有 `title`！只填写需要更新的排期字段。
-3. 若出现明确时间推迟（新日期晚于原估计窗口），设 `"is_delay": true` 并写 `"delay_reason"`。
-4. 只返回 JSON：`{{"updates": [{{"index": 0, "new_date": "YYYY-MM-DD", "new_label": "简洁时间标签(含具体日期/会议/电话会)", "new_short": "可选10字内短名", "confirmed": "yes", "time_note_prefix": "一句话客观排期事实与摘要编号（公司公告 {mm_dd}）", "co_read_prefix": "若涉及关键读出，补充一两句公司官方最新披露排期", "is_delay": false, "delay_reason": ""}}]}}`。"""
+3. 若公告原文写明了具体钟点（如 `6:00 PM PT`、`7:45 PM PT`、`8:00 am ET`、`4:30 PM EST`），请严格按时区换算为标准 UTC ISO 时间戳（11月–次年3月初美国冬令时 EST=UTC-5 / PST=UTC-8；3月–11月初夏令时 EDT=UTC-4 / PDT=UTC-7），填写 `"at_utc"`（主/首场 UTC 时间）与 `"time_plan"`（多场次精确时刻表，每行格式 `"场次名称 | YYYY-MM-DDTHH:MM:00Z | 原时区时间说明"`）；未写具体钟点则留空。
+4. 若出现明确时间推迟（新日期晚于原估计窗口），设 `"is_delay": true` 并写 `"delay_reason"`。
+5. 只返回 JSON：`{{"updates": [{{"index": 0, "new_date": "YYYY-MM-DD", "new_label": "简洁时间标签(含具体日期/会议/电话会)", "new_short": "可选10字内短名", "confirmed": "yes", "at_utc": "可选YYYY-MM-DDTHH:MM:00Z", "time_plan": ["可选: 场次 | YYYY-MM-DDTHH:MM:00Z | 原时区说明"], "time_note_prefix": "一句话客观排期事实与摘要编号（公司公告 {mm_dd}）", "co_read_prefix": "若涉及关键读出，补充一两句公司官方最新披露排期", "is_delay": false, "delay_reason": ""}}]}}`。"""
 
     changed = False
     warns = []
@@ -882,6 +907,20 @@ def _auto_link_catalyst_from_official_event(tk, t_doc, ev, facts, call_gemini_fn
             if u.get("new_short"):
                 cat["short"] = str(u["new_short"]).strip()[:20]
             cat["confirmed"] = "yes" if u.get("confirmed", "yes") == "yes" else cat.get("confirmed", "no")
+            at_utc = str(u.get("at_utc") or "").strip()
+            if re.match(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2})?Z$", at_utc):
+                cat["atUtc"] = at_utc
+            tp_raw = u.get("time_plan") or []
+            if isinstance(tp_raw, list) and tp_raw:
+                valid_tp = []
+                for ln in tp_raw:
+                    parts = [p.strip() for p in re.split(r"[|｜]", str(ln or ""))]
+                    if len(parts) >= 2 and re.match(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2})?Z$", parts[1]):
+                        valid_tp.append(" | ".join(parts[:3]))
+                if valid_tp:
+                    cat["timePlan"] = valid_tp
+                    if not cat.get("atUtc"):
+                        cat["atUtc"] = valid_tp[0].split(" | ")[1]
             prefix = str(u.get("time_note_prefix") or "").strip()
             if prefix:
                 old_tn = str(cat.get("timeNote") or "").strip()
@@ -910,7 +949,7 @@ def _create_event_proposal(tk, t_doc, ev, facts, deep_text, call_gemini_fn, api_
         prompt = f"""请严格按照《生科标的研究台 genSpec》规范，将下面 {tk} 刚刚发布的官方动态抽取为 JSON 格式的「待审核提案 items」。
 ⚠️ 铁律：
 1. 严格保留数字、剂量、时间点、样本量、对照组、金额、股数、价格与括号出处（如 `（公司8-K {ev_date[5:].replace('-','/')}）`），绝不编造！
-2. 涉及风险预警写进 target="warn"；内部人 Form 4 写进 target="insiders"；重要洞见写进 target="expect.insights"（必填 topic/claim/evidence/sowhat，其中 sowhat 以 "AI 判断：" 开头）；若公告披露了全新的独立催化剂或需要新建催化剂（现有名称：{json.dumps(cat_titles[:6], ensure_ascii=False)}，既有排期已自动联动，勿重复新建同名项），写进 target="catalysts"。
+2. 涉及风险预警写进 target="warn"；内部人 Form 4 写进 target="insiders"；重要洞见写进 target="expect.insights"（必填 topic/claim/evidence/sowhat，其中 sowhat 以 "AI 判断：" 开头）；若公告披露了全新的独立催化剂或需要新建催化剂（现有名称：{json.dumps(cat_titles[:6], ensure_ascii=False)}，既有排期已自动联动，勿重复新建同名项），写进 target="catalysts"（若原文含具体钟点，同步换算 UTC 填入 fields.atUtc 与 fields.timePlan）。
 3. 每项格式：{{"action":"add","target":"warn|insiders|expect.insights|catalysts","reason":"一句话依据","fields":{{...}}}}。
 4. 只返回 JSON 对象：{{"items":[...]}}。若无实质结构化条目，返回 {{"items":[]}}。
 
