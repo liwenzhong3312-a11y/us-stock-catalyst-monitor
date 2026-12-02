@@ -1341,6 +1341,7 @@ def promote_and_sweep_ir_webcasts(portfolio, all_props, deadline=None):
 
         payload = {k: v for k, v in doc.items() if k != "id"}
         ev_dt_obj = _parse_iso_utc(f"{event_date}T00:00:00Z") if re.match(r"^\d{4}-\d{2}-\d{2}$", event_date) else None
+        is_future_event = bool(ev_dt_obj and now_utc < ev_dt_obj + datetime.timedelta(hours=18))
         is_stale_past = bool(ev_dt_obj and (now_utc - ev_dt_obj).total_seconds() > 3 * 86400)
         if wurl:
             payload["webcastUrl"] = wurl
@@ -1350,7 +1351,7 @@ def promote_and_sweep_ir_webcasts(portfolio, all_props, deadline=None):
             doc.update(payload)
             promoted += 1
             print(f"[INFO] Promoted scheduled_webcast -> queued_webcast for {sym}: {wurl}")
-        elif doc.get("autoDiscovered") and (is_stale_past or retries >= 5):
+        elif doc.get("autoDiscovered") and not is_future_event and (is_stale_past or retries >= 5):
             today_str = now_utc.strftime("%Y-%m-%d")
             note_msg = f"云端巡检官网 IR 确认未提供公开音频回放链接（{today_str} 自动归档）"
             payload["status"] = "dismissed"

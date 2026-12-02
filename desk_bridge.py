@@ -386,21 +386,36 @@ def sync_event_to_desk(ev, facts, deep_text="", call_gemini_fn=None, api_key="",
                 t_doc["alerts"] = alerts[:80]
                 changed = True
 
-        # (b) 官方公告写入 events（公司公告）
+        # (b) 官方公告写入 events（公司公告，严格采用 V2 detail + 五段式 docs 结构）
         if is_official:
             events = list(t_doc.get("events") or [])
             if not _is_dup_item(events, url, title_cn):
-                ev_type = "SEC申报" if sec_mode in ("10q_10k", "s3_424b", "form4", "general") else (
-                    "财报" if "业绩" in category else ("融资" if sec_mode == "s3_424b" else "公告")
-                )
-                what_txt = re.sub(r"\s+", " ", (deep_text or body_cn)).strip()[:360]
+                if sec_mode in ("10q_10k",):
+                    ev_type = "财报"
+                elif sec_mode in ("s3_424b",):
+                    ev_type = "融资"
+                elif sec_mode in ("form4",):
+                    ev_type = "内部人"
+                elif sec_mode in ("8k_items", "general"):
+                    ev_type = "SEC申报"
+                elif any(k in category for k in ("临床",)) or re.search(r"(?i)\b(clinical|trial|phase\s*[123i]+|interim|topline|data|present|wcirdc|aha|easl|ash|asco)\b", ev.get("title", "")):
+                    ev_type = "临床"
+                elif any(k in category for k in ("监管",)):
+                    ev_type = "监管"
+                elif "业绩" in category:
+                    ev_type = "财报"
+                else:
+                    ev_type = "公告"
+                detail_txt = re.sub(r"\s+", " ", (deep_text or body_cn)).strip()[:600]
+                src_short = str(ev.get("source") or "公司公告").split("|")[0].strip()[:32]
+                doc_kind = f"SEC {ev.get('sec_form')}" if ev.get("sec_form") else "新闻稿"
                 events.insert(0, {
                     "date": ev_date,
                     "type": ev_type,
                     "title": title_cn[:120],
-                    "what": what_txt,
+                    "detail": detail_txt,
                     "url": url,
-                    "docs": [f"原文|{url}"] if url else [],
+                    "docs": [f"{doc_kind} |  | {ev_date} | {src_short} | {url}"] if url else [],
                 })
                 t_doc["events"] = events[:100]
                 mon = t_doc.setdefault("monitor", {})
@@ -431,13 +446,29 @@ def sync_event_to_desk(ev, facts, deep_text="", call_gemini_fn=None, api_key="",
                 mon.setdefault("fetched", {})["media"] = bj_today
                 changed = True
 
+        # (c.5) 官方临床/会议/监管/财报重大公告 -> 自动联动更新既有催化剂排期（直接联动 01 结论卡 · 下一个关键事件）
+        extra_warn_items = []
+        is_cat_candidate = is_official and (
+            score >= 7
+            or any(k in category for k in ("临床", "监管", "事项预告", "合作", "业绩"))
+            or bool(re.search(r"(?i)\b(present|data|readout|topline|interim|phase\s*[123i]+|pdufa|fda|snda|nda|bla|trial|conference|webinar)\b", ev.get("title", "")))
+        )
+        if is_cat_candidate and call_gemini_fn and api_key:
+            cat_changed, cat_warns = _auto_link_catalyst_from_official_event(
+                tk, t_doc, ev, facts, call_gemini_fn, api_key
+            )
+            if cat_changed:
+                changed = True
+            if cat_warns:
+                extra_warn_items.extend(cat_warns)
+
         if changed:
             patch_doc("tickers", tk, t_doc, timeout=timeout)
             _TICKER_CACHE["docs"][tk] = t_doc
 
-        # (d) 重大事件 / Form 4 / 融资申报 / SEC 红旗硬规则 -> 生成待审核提案 proposals（不直接覆写主模块）
-        redflag_items = _build_sec_redflag_items(ev, ev_date, title_cn, body_cn)
-        should_propose = bool(redflag_items) or (is_official and (sec_mode in ("s3_424b", "form4") or score >= 8))
+        # (d) 重大事件 / 7+ 分官方公告 / Form 4 / 融资申报 / SEC 红旗硬规则 -> 生成待审核提案 proposals
+        redflag_items = _build_sec_redflag_items(ev, ev_date, title_cn, body_cn) + extra_warn_items
+        should_propose = bool(redflag_items) or (is_official and (sec_mode in ("s3_424b", "form4") or score >= 7 or is_cat_candidate))
         if should_propose:
             _create_event_proposal(tk, t_doc, ev, facts, deep_text, call_gemini_fn, api_key, timeout=timeout, preset_items=redflag_items)
         return True
@@ -506,13 +537,15 @@ def _sanitize_view_fields(f, cat_fallback="", default_date="", default_src="", d
     return out
 
 
-def _sanitize_insight_fields(f, cat_fallback="", default_date="", default_src=""):
+def _sanitize_insight_fields(f, cat_fallback="", default_date="", default_src="", reason_fallback=""):
     allowed = {"topic", "claim", "evidence", "sowhat", "src", "date", "mod"}
     out = {k: v for k, v in (f or {}).items() if k in allowed and v not in (None, "")}
     if not out.get("claim"):
         out["claim"] = str((f or {}).get("title") or cat_fallback or "会议核心结论").strip()
     if not out.get("evidence") and (f or {}).get("ev"):
         out["evidence"] = str(f["ev"]).strip()
+    if not out.get("evidence") and ((f or {}).get("reason") or reason_fallback):
+        out["evidence"] = str((f or {}).get("reason") or reason_fallback).strip()
     if not out.get("sowhat") and (f or {}).get("take"):
         out["sowhat"] = str(f["take"]).strip()
     if out.get("sowhat") and not str(out["sowhat"]).startswith("AI 判断"):
@@ -639,26 +672,37 @@ def normalize_proposal_items(raw_items, default_date="", default_src="", default
         reason = str(it.get("reason") or "").strip()
 
         if target and isinstance(fields, dict) and fields:
+            item_idx = it.get("index")
+            has_idx = isinstance(item_idx, int) and item_idx >= 0
+            def _mk(tgt, rsn, flds):
+                obj = {"action": action if (action == "update" and has_idx) else "add", "target": tgt, "reason": rsn, "fields": flds}
+                if obj["action"] == "update":
+                    obj["index"] = item_idx
+                return obj
+
             if target == "expect.views":
                 clean_f = _sanitize_view_fields(fields, "", default_date, default_src, default_url)
                 if clean_f.get("cat") and (clean_f.get("args") or clean_f.get("eff") or clean_f.get("frame")):
-                    out.append({"action": action, "target": target, "reason": reason or "提取自官方口径", "fields": clean_f})
+                    out.append(_mk(target, reason or "提取自官方口径", clean_f))
             elif target == "expect.insights":
-                clean_f = _sanitize_insight_fields(fields, "", default_date, default_src)
-                if clean_f.get("claim"):
-                    out.append({"action": action, "target": target, "reason": reason or "提取自核心洞见", "fields": clean_f})
+                clean_f = _sanitize_insight_fields(fields, "", default_date, default_src, reason_fallback=reason)
+                if clean_f.get("claim") and (clean_f.get("evidence") or clean_f.get("sowhat")):
+                    out.append(_mk(target, reason or "提取自核心洞见", clean_f))
             elif target == "sources":
                 _add_source(fields.get("title"), fields.get("url"), reason or "自动归档文献来源")
             elif target == "catalysts":
-                clean_f = _sanitize_catalyst_fields(fields, default_date)
-                if clean_f.get("title"):
-                    out.append({"action": action, "target": target, "reason": reason or "会议披露新催化剂/时间窗", "fields": clean_f})
+                if action == "update" and has_idx:
+                    out.append(_mk(target, reason or "官方公告更新催化剂排期", fields))
+                else:
+                    clean_f = _sanitize_catalyst_fields(fields, default_date)
+                    if clean_f.get("title"):
+                        out.append(_mk(target, reason or "会议披露新催化剂/时间窗", clean_f))
             elif target == "warn":
                 clean_f = _sanitize_warn_fields(fields, default_date, default_url)
                 if clean_f.get("title"):
-                    out.append({"action": action, "target": target, "reason": reason or "会议口径预警信号", "fields": clean_f})
+                    out.append(_mk(target, reason or "会议口径预警信号", clean_f))
             else:
-                out.append({"action": action, "target": target, "reason": reason, "fields": fields})
+                out.append(_mk(target, reason, fields))
             continue
 
         # 兼容嵌套结构拆平：{"cat": ..., "expect": {"views": [...], "insights": ...}, "sources": [...]}
@@ -754,6 +798,109 @@ def _build_sec_redflag_items(ev, ev_date, title_cn, body_cn):
     return out
 
 
+def _auto_link_catalyst_from_official_event(tk, t_doc, ev, facts, call_gemini_fn, api_key):
+    """
+    官方临床/会议/监管公告到达后，自动比对研究台现有未发生自持催化剂：
+    若该公告锁定或细化了某条既有催化剂的展示日期/会议窗口（不含 by='本人' 或 ★），
+    直接自动更新该催化剂的 date/label/confirmed/timeNote（严格保持 title 原字不变以不断开 expect.reads），
+    从而实现「03 催化剂」与「01 结论卡 · 下一个关键事件」的实时自动联动。
+    """
+    cats = t_doc.get("catalysts") or []
+    pending_cats = []
+    for idx, c in enumerate(cats):
+        if c.get("owner") != "competitor" and c.get("status") != "已发生":
+            pending_cats.append({
+                "index": idx,
+                "title": c.get("title", ""),
+                "short": c.get("short", ""),
+                "date": c.get("date", ""),
+                "label": c.get("label", ""),
+                "confirmed": c.get("confirmed", "no"),
+                "protected": bool(c.get("by") == "本人" or "★" in str(c.get("title", ""))),
+            })
+    if not pending_cats:
+        return False, []
+
+    ev_date = ev.get("published_at").strftime("%Y-%m-%d") if hasattr(ev.get("published_at"), "strftime") else _today_bj()
+    mm_dd = f"{int(ev_date[5:7])}/{int(ev_date[8:10])}" if re.match(r"^\d{4}-\d{2}-\d{2}$", ev_date) else ev_date
+    url = str(ev.get("url") or "").strip()
+
+    prompt = f"""你是生物医药研究台的数据联动引擎。{tk} 刚刚发布了一篇官方公告，请判断它是否**锁定或更新了**下方既有待发生催化剂的具体会议/读出/审评日期或时间窗口。
+
+【既有待发生催化剂】：
+{json.dumps(pending_cats[:10], ensure_ascii=False)}
+
+【最新官方公告】（发布日期 {ev_date}）：
+标题：{facts.get('title_cn', '')} ({ev.get('title', '')})
+正文：
+{str(facts.get('body_cn') or ev.get('body_en') or '')[:5500]}
+
+⚠️ 规则：
+1. 仅当公告**明确给出了**某个既有催化剂的具体会议展示日期、数据读出日期、电话会日期或新的官方时间窗口时，才输出更新对象；若只是泛泛提及或完全无关，返回 `{{"updates":[]}}`。
+2. 绝对禁止修改或重命名原有 `title`！只填写需要更新的排期字段。
+3. 若出现明确时间推迟（新日期晚于原估计窗口），设 `"is_delay": true` 并写 `"delay_reason"`。
+4. 只返回 JSON：`{{"updates": [{{"index": 0, "new_date": "YYYY-MM-DD", "new_label": "简洁时间标签(含具体日期/会议/电话会)", "new_short": "可选10字内短名", "confirmed": "yes", "time_note_prefix": "一句话客观排期事实与摘要编号（公司公告 {mm_dd}）", "co_read_prefix": "若涉及关键读出，补充一两句公司官方最新披露排期", "is_delay": false, "delay_reason": ""}}]}}`。"""
+
+    changed = False
+    warns = []
+    try:
+        raw, _ = call_gemini_fn(api_key, prompt, expect_json=True)
+        if not raw:
+            return False, []
+        parsed = json.loads(raw)
+        for u in (parsed.get("updates") or []):
+            idx = u.get("index")
+            if not isinstance(idx, int) or idx < 0 or idx >= len(cats):
+                continue
+            cat = cats[idx]
+            if cat.get("by") == "本人" or "★" in str(cat.get("title", "")):
+                continue
+            new_date = str(u.get("new_date") or "").strip()
+            if not re.match(r"^\d{4}-\d{2}-\d{2}$", new_date):
+                continue
+            old_date = str(cat.get("date") or "")
+            old_label = str(cat.get("label") or "")
+            if u.get("is_delay") and old_date and new_date > old_date:
+                warns.append({
+                    "action": "add",
+                    "target": "warn",
+                    "reason": f"官方公告更新 {cat.get('short') or cat.get('title')} 排期推迟",
+                    "fields": {
+                        "date": ev_date,
+                        "type": "时间表推迟",
+                        "level": "高" if cat.get("impact") == "高" else "中",
+                        "title": f"{cat.get('short') or cat.get('title')} 时间表调整：{old_label or old_date} → {u.get('new_label') or new_date}",
+                        "before": old_label or old_date,
+                        "after": str(u.get("new_label") or new_date),
+                        "detail": str(u.get("delay_reason") or u.get("time_note_prefix") or "")[:300],
+                        "url": url,
+                    },
+                })
+            cat["date"] = new_date
+            if u.get("new_label"):
+                cat["label"] = str(u["new_label"]).strip()[:80]
+            if u.get("new_short"):
+                cat["short"] = str(u["new_short"]).strip()[:20]
+            cat["confirmed"] = "yes" if u.get("confirmed", "yes") == "yes" else cat.get("confirmed", "no")
+            prefix = str(u.get("time_note_prefix") or "").strip()
+            if prefix:
+                old_tn = str(cat.get("timeNote") or "").strip()
+                if prefix[:24] not in old_tn:
+                    cat["timeNote"] = f"{prefix}；{old_tn}".strip("；") if old_tn else prefix
+            co_prefix = str(u.get("co_read_prefix") or "").strip()
+            if co_prefix:
+                for rd in ((t_doc.get("expect") or {}).get("reads") or []):
+                    if rd.get("cat") == cat.get("title") and rd.get("by") != "本人":
+                        old_co = str(rd.get("co") or "").strip()
+                        if co_prefix[:20] not in old_co:
+                            rd["co"] = f"{co_prefix}（公司公告 {mm_dd}）。{old_co}".strip("。") if old_co else f"{co_prefix}（公司公告 {mm_dd}）"
+            changed = True
+            print(f"[INFO] Auto-linked catalyst [{tk}] #{idx} '{cat.get('title','')[:30]}' -> {new_date} ({cat.get('label','')})")
+    except Exception as e:
+        print(f"[WARN] Auto catalyst link error for {tk}: {e}")
+    return changed, warns
+
+
 def _create_event_proposal(tk, t_doc, ev, facts, deep_text, call_gemini_fn, api_key, timeout=8, preset_items=None):
     cat_titles = [c.get("title") for c in (t_doc.get("catalysts") or []) if c.get("title")]
     url = str(ev.get("url") or "").strip()
@@ -763,7 +910,7 @@ def _create_event_proposal(tk, t_doc, ev, facts, deep_text, call_gemini_fn, api_
         prompt = f"""请严格按照《生科标的研究台 genSpec》规范，将下面 {tk} 刚刚发布的官方动态抽取为 JSON 格式的「待审核提案 items」。
 ⚠️ 铁律：
 1. 严格保留数字、剂量、时间点、样本量、对照组、金额、股数、价格与括号出处（如 `（公司8-K {ev_date[5:].replace('-','/')}）`），绝不编造！
-2. 涉及风险预警写进 target="warn"；内部人 Form 4 写进 target="insiders"；重要洞见写进 target="expect.insights"；若涉及现有催化剂（现有名称：{json.dumps(cat_titles[:6], ensure_ascii=False)}）进展或推迟，写进 target="catalysts"（名称必须与既有完全一致或新建）。
+2. 涉及风险预警写进 target="warn"；内部人 Form 4 写进 target="insiders"；重要洞见写进 target="expect.insights"（必填 topic/claim/evidence/sowhat，其中 sowhat 以 "AI 判断：" 开头）；若公告披露了全新的独立催化剂或需要新建催化剂（现有名称：{json.dumps(cat_titles[:6], ensure_ascii=False)}，既有排期已自动联动，勿重复新建同名项），写进 target="catalysts"。
 3. 每项格式：{{"action":"add","target":"warn|insiders|expect.insights|catalysts","reason":"一句话依据","fields":{{...}}}}。
 4. 只返回 JSON 对象：{{"items":[...]}}。若无实质结构化条目，返回 {{"items":[]}}。
 
