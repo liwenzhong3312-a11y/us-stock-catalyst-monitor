@@ -33,11 +33,20 @@ SPREADSHEET_ID = os.environ.get(
 
 VAULT_MODELS = [
     "gemini-3-flash-preview",
-    "gemini-3.1-flash-lite",
     "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+    "gemini-flash-lite-latest",
+    "gemini-4-hydrogen",
+    "gemini-3.5-flash",
+]
+
+VAULT_DEEP_MODELS = [
+    "gemini-4-hydrogen",
+    "gemini-3-flash-preview",
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
     "gemini-flash-lite-latest",
     "gemini-3.5-flash",
-    "gemini-pro-latest",
 ]
 
 _KEY_INDEX = 0
@@ -914,13 +923,15 @@ def call_gemini_with_rotation(
     parts.append({"text": prompt})
 
     now_ts = time.time()
-    active_models = [m for m in VAULT_MODELS if now_ts >= _MODEL_COOLDOWN_UNTIL.get(m, 0)]
+    base_models = VAULT_DEEP_MODELS if deep_thinking else VAULT_MODELS
+    active_models = [m for m in base_models if now_ts >= _MODEL_COOLDOWN_UNTIL.get(m, 0)]
     if not active_models:
         _MODEL_COOLDOWN_UNTIL.clear()
-        active_models = list(VAULT_MODELS)
+        active_models = list(base_models)
 
     for model in active_models:
         rate_limit_hits = 0
+        overload_hits = 0
         for attempt in range(len(keys)):
             key = keys[(_KEY_INDEX + attempt) % len(keys)]
             url = (
@@ -930,15 +941,16 @@ def call_gemini_with_rotation(
             gen_cfg = {"temperature": 0.15}
             if expect_json:
                 gen_cfg["responseMimeType"] = "application/json"
-            if deep_thinking and ("gemini-3-flash" in model or "pro" in model):
+            if deep_thinking and ("gemini-4-hydrogen" in model or "gemini-3-flash" in model or "gemini-3.5-flash" in model):
                 gen_cfg["thinkingConfig"] = {"thinkingBudget": 4096}
 
             payload = {
                 "contents": [{"parts": parts}],
                 "generationConfig": gen_cfg,
             }
+            req_timeout = 35 if model in ("gemini-4-hydrogen", "gemini-3.5-flash") else 90
             try:
-                resp = http_json(url, method="POST", payload=payload, timeout=90)
+                resp = http_json(url, method="POST", payload=payload, timeout=req_timeout)
                 _KEY_INDEX = (_KEY_INDEX + attempt + 1) % len(keys)
                 candidates = resp.get("candidates", [])
                 if candidates and "content" in candidates[0]:
@@ -957,10 +969,22 @@ def call_gemini_with_rotation(
                     break
                 if e.code in (429, 503):
                     rate_limit_hits += 1
+                    if e.code == 503:
+                        overload_hits += 1
+                        if overload_hits >= 2:
+                            _MODEL_COOLDOWN_UNTIL[model] = time.time() + 180
+                            print(f"[INFO] Vault fast-cooling overloaded model {model} for 180s.")
+                            break
                     time.sleep(0.3)
                     continue
             except Exception as e:
                 print(f"[WARN] Gemini key#{attempt+1} model {model} error: {e}")
+                if isinstance(e, TimeoutError) or "timed out" in str(e).lower():
+                    overload_hits += 1
+                    if overload_hits >= 2:
+                        _MODEL_COOLDOWN_UNTIL[model] = time.time() + 180
+                        print(f"[INFO] Vault fast-cooling overloaded model {model} for 180s.")
+                        break
         if rate_limit_hits >= len(keys):
             _MODEL_COOLDOWN_UNTIL[model] = time.time() + 180
             print(f"[INFO] Vault cooling down rate-limited model {model} for 180s.")

@@ -39,21 +39,22 @@ SPREADSHEET_ID = os.environ.get(
 )
 SEC_USER_AGENT = "AntigravityBiotechMonitor/3.0 (neo664939@gmail.com)"
 
-# 模型清单按 2026-12-02 对全部 Key 实测可用性维护：2.5 系列已下线(404)，3.6-flash 过慢(~50s)；新增/改动前必须先逐个实测
+# 模型清单按 2026-12-03 对全部 5 个 Key 实测维护：移除 404(2.5) 与永久 429(Pro) 模型；深度分析优先尝鲜 gemini-4-hydrogen，拥堵时秒切 3-flash
 GEMINI_TRIAGE_MODELS = [
     "gemini-3-flash-preview",
-    "gemini-3.1-flash-lite",
     "gemini-3.5-flash-lite",
-    "gemini-3.5-flash",
+    "gemini-3.1-flash-lite",
     "gemini-flash-lite-latest",
+    "gemini-4-hydrogen",
 ]
 
 GEMINI_DEEP_MODELS = [
+    "gemini-4-hydrogen",
     "gemini-3-flash-preview",
-    "gemini-3.5-flash",
-    "gemini-3.1-pro-preview",
-    "gemini-pro-latest",
+    "gemini-3.5-flash-lite",
     "gemini-3.1-flash-lite",
+    "gemini-flash-lite-latest",
+    "gemini-3.5-flash",
 ]
 
 
@@ -1726,6 +1727,7 @@ def call_gemini(api_key, prompt, expect_json=False, use_search=False, deep_think
 
     for model in active_models:
         rate_limit_hits = 0
+        overload_hits = 0
         for attempt in range(len(keys)):
             cur_key = keys[(_GEMINI_KEY_IDX + attempt) % len(keys)]
             url = (
@@ -1749,7 +1751,10 @@ def call_gemini(api_key, prompt, expect_json=False, use_search=False, deep_think
                 payload["tools"] = [{"google_search": {}}]
 
             try:
-                req_timeout = 65 if deep_thinking else 45
+                if model in ("gemini-4-hydrogen", "gemini-3.5-flash"):
+                    req_timeout = 35 if deep_thinking else 22
+                else:
+                    req_timeout = 65 if deep_thinking else 45
                 req = urllib.request.Request(
                     url,
                     data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
@@ -1779,10 +1784,22 @@ def call_gemini(api_key, prompt, expect_json=False, use_search=False, deep_think
                     break
                 if e.code in (429, 503):
                     rate_limit_hits += 1
+                    if e.code == 503:
+                        overload_hits += 1
+                        if overload_hits >= 2:
+                            _MODEL_COOLDOWN_UNTIL[model] = time.time() + 180
+                            print(f"[INFO] Fast-cooling overloaded model {model} for 180s.")
+                            break
                     time.sleep(0.5)
                     continue
             except Exception as e:
                 print(f"[WARN] Gemini key#{attempt+1} model {model} error: {e}")
+                if isinstance(e, TimeoutError) or "timed out" in str(e).lower():
+                    overload_hits += 1
+                    if overload_hits >= 2:
+                        _MODEL_COOLDOWN_UNTIL[model] = time.time() + 180
+                        print(f"[INFO] Fast-cooling overloaded model {model} for 180s.")
+                        break
         if rate_limit_hits >= len(keys):
             _MODEL_COOLDOWN_UNTIL[model] = time.time() + 180
             print(f"[INFO] Cooling down rate-limited model {model} for 180s to avoid repeated 429/503 retries.")
