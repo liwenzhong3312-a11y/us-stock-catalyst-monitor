@@ -529,6 +529,33 @@ def _normalize_insight_topic(text):
     return "商业化"
 
 
+VALID_PROPOSAL_TARGETS = {
+    "expect.views", "expect.reads", "expect.insights",
+    "banks", "catalysts", "competitors", "compLog", "warn", "sources",
+    "insiders", "inst.holders", "inst.overhang", "pipeline",
+    "finance", "finance.quarters", "finance.raises", "finance.debt",
+    "valuation", "management.people", "management.flags", "patent.items",
+    "market.assumptions", "market.pains", "market.studies", "market.voices",
+    "market.analogs", "market.gtm", "market.funnel",
+    "mna.buyers", "mna.signals", "mna.comps",
+}
+
+
+def _to_opt_number(val):
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, (int, float)):
+        return None if (math.isnan(val) or math.isinf(val)) else val
+    s = str(val).strip()
+    if not s or len(s) > 24:
+        return None
+    m = re.match(r"^\$?\s*(-?\d+(?:\.\d+)?)\s*(?:美元|USD|\$)?$", s, re.I)
+    if not m:
+        return None
+    num = float(m.group(1))
+    return int(num) if num.is_integer() else num
+
+
 def _sanitize_view_fields(f, cat_fallback="", default_date="", default_src="", default_url=""):
     allowed = {
         "cat", "side", "src", "date", "venue", "eff", "frame", "args",
@@ -539,12 +566,18 @@ def _sanitize_view_fields(f, cat_fallback="", default_date="", default_src="", d
         out["cat"] = cat_fallback
     if not out.get("args") and f and f.get("text"):
         out["args"] = str(f["text"]).strip()
-    out.setdefault("side", "公司")
+    if out.get("side") not in ("公司", "投行", "买方 / KOL"):
+        out["side"] = "投行" if "研报" in str(default_src or "") else "公司"
+    if out.get("tone") not in ("极度乐观", "乐观", "中性", "谨慎", "悲观"):
+        out.pop("tone", None)
+    if out.get("chg") not in ("上调", "不变", "下调", "首次"):
+        out.pop("chg", None)
     if default_src and not out.get("src"):
         out["src"] = default_src
     if default_date and not out.get("date"):
         out["date"] = default_date
-    out.setdefault("full", "是")
+    if out.get("full") not in ("是", "否（摘要 / 截图）"):
+        out["full"] = "是"
     if default_url and not out.get("url"):
         out["url"] = default_url
     return out
@@ -554,18 +587,20 @@ def _sanitize_insight_fields(f, cat_fallback="", default_date="", default_src=""
     allowed = {"topic", "claim", "evidence", "sowhat", "src", "date", "mod"}
     out = {k: v for k, v in (f or {}).items() if k in allowed and v not in (None, "")}
     if not out.get("claim"):
-        out["claim"] = str((f or {}).get("title") or cat_fallback or "会议核心结论").strip()
+        out["claim"] = str((f or {}).get("title") or cat_fallback or "核心结论").strip()
     if not out.get("evidence") and (f or {}).get("ev"):
         out["evidence"] = str(f["ev"]).strip()
     if not out.get("evidence") and ((f or {}).get("reason") or reason_fallback):
         out["evidence"] = str((f or {}).get("reason") or reason_fallback).strip()
     if not out.get("sowhat") and (f or {}).get("take"):
         out["sowhat"] = str(f["take"]).strip()
-    if out.get("sowhat") and not str(out["sowhat"]).startswith("AI 判断"):
-        out["sowhat"] = "AI 判断：" + str(out["sowhat"]).lstrip("：: ")
     valid_topics = {"医生与患者", "疗效门槛", "竞争格局", "安全与给药", "商业化", "管理层可信度"}
     if out.get("topic") not in valid_topics:
         out["topic"] = _normalize_insight_topic(f"{out.get('claim','')} {out.get('evidence','')} {out.get('sowhat','')}")
+    valid_mods = {"", "comp", "mkt", "bv", "ins", "warn", "thesis", "bench"}
+    if out.get("mod") not in valid_mods:
+        topic_mod_map = {"竞争格局": "comp", "商业化": "mkt", "管理层可信度": "ins"}
+        out["mod"] = topic_mod_map.get(out["topic"], "")
     if default_src and not out.get("src"):
         out["src"] = default_src
     if default_date and not out.get("date"):
@@ -573,11 +608,95 @@ def _sanitize_insight_fields(f, cat_fallback="", default_date="", default_src=""
     return out
 
 
-def _sanitize_catalyst_fields(f, default_date=""):
-    allowed = {"title", "short", "tier", "owner", "who", "type", "date", "label", "confirmed", "impact", "atUtc", "timePlan"}
+def _sanitize_bank_fields(f, default_date="", default_url=""):
+    allowed = {
+        "date", "firm", "bullV", "bearV", "analyst", "action", "rating", "vsMe",
+        "ptOld", "ptNew", "thesis", "assumptions", "pos", "peak", "peakBasis",
+        "method", "basisSrc", "url",
+    }
+    raw = dict(f or {})
+    out = {k: v for k, v in raw.items() if k in allowed and v not in (None, "")}
+    if not out.get("firm"):
+        return {}
+    extra_assumptions = []
+    for num_k, lbl in (("ptOld", "原目标价"), ("ptNew", "新目标价"), ("bullV", "牛市情景"), ("bearV", "熊市情景")):
+        if num_k in out:
+            raw_v = out[num_k]
+            parsed_num = _to_opt_number(raw_v)
+            if parsed_num is not None:
+                out[num_k] = parsed_num
+            else:
+                out.pop(num_k, None)
+                s_v = str(raw_v).strip()
+                if num_k in ("bullV", "bearV") and s_v and s_v != "未说明":
+                    extra_assumptions.append(f"{lbl}：{s_v}")
+    if extra_assumptions:
+        base_a = str(out.get("assumptions") or "").strip()
+        joined = "；".join(extra_assumptions)
+        out["assumptions"] = f"{base_a}；{joined}".strip("；") if base_a else joined
+
+    valid_actions = {"催化剂观察", "首次覆盖", "上调评级", "下调评级", "重申", "上调目标价", "下调目标价", "停止覆盖"}
+    act = str(out.get("action") or "").strip()
+    if act in ("维持", "维持评级"):
+        out["action"] = "重申"
+    elif act and act not in valid_actions:
+        out["action"] = "重申"
+    if out.get("vsMe") not in ("未评估", "一致", "部分一致", "分歧"):
+        out.pop("vsMe", None)
+    if default_date and not out.get("date"):
+        out["date"] = default_date
+    if default_url and not out.get("url"):
+        out["url"] = default_url
+    if not out.get("basisSrc"):
+        out["basisSrc"] = "研报全文"
+    return out
+
+
+def _sanitize_read_fields(f):
+    allowed = {"cat", "short", "co", "sell", "meet", "beat", "miss", "implied", "note", "bName", "bWk", "bLo", "bHi", "bEnd", "bGrp"}
     out = {k: v for k, v in (f or {}).items() if k in allowed and v not in (None, "")}
+    for nk in ("bWk", "bLo", "bHi"):
+        if nk in out:
+            n = _to_opt_number(out[nk])
+            if n is not None:
+                out[nk] = n
+            else:
+                out.pop(nk, None)
+    return out
+
+
+def _sanitize_catalyst_fields(f, default_date=""):
+    allowed = {
+        "title", "short", "tier", "owner", "who", "type", "date", "label",
+        "confirmed", "impact", "atUtc", "timePlan", "metrics", "timeNote", "watch", "surprise",
+    }
+    raw = dict(f or {})
+    if not raw.get("title") and raw.get("event"):
+        raw["title"] = raw["event"]
+    out = {k: v for k, v in raw.items() if k in allowed and v not in (None, "")}
     if not out.get("title"):
         return {}
+    raw_dt = str(out.get("date") or "").strip()
+    if raw_dt and not re.match(r"^\d{4}-\d{2}-\d{2}$", raw_dt):
+        out.setdefault("label", raw_dt)
+        m_ym = re.match(r"^(\d{4})-(\d{2})$", raw_dt)
+        m_q = re.match(r"^(\d{4})-?Q([1-4])$", raw_dt, re.I)
+        m_h = re.match(r"^(\d{4})-?H([12])$", raw_dt, re.I)
+        if m_ym:
+            yr, mo = int(m_ym.group(1)), int(m_ym.group(2))
+            last_day = 28 if mo == 2 else (30 if mo in (4, 6, 9, 11) else 31)
+            out["date"] = f"{yr:04d}-{mo:02d}-{last_day:02d}"
+        elif m_q:
+            yr, q = int(m_q.group(1)), int(m_q.group(2))
+            q_end = {1: "03-31", 2: "06-30", 3: "09-30", 4: "12-31"}[q]
+            out["date"] = f"{yr:04d}-{q_end}"
+        elif m_h:
+            yr, h = int(m_h.group(1)), int(m_h.group(2))
+            out["date"] = f"{yr:04d}-06-30" if h == 1 else f"{yr:04d}-12-31"
+        elif default_date:
+            out["date"] = default_date
+        else:
+            out.pop("date", None)
     out.setdefault("tier", "关键")
     if out["tier"] not in ("关键", "观察"):
         out["tier"] = "关键"
@@ -608,6 +727,76 @@ def _sanitize_warn_fields(f, default_date="", default_url=""):
         out["date"] = default_date
     if default_url and not out.get("url"):
         out["url"] = default_url
+    return out
+
+
+def _sanitize_comp_log_fields(f, default_date="", default_url=""):
+    allowed = {"date", "asset", "etype", "change", "url", "impact"}
+    out = {k: v for k, v in (f or {}).items() if k in allowed and v not in (None, "")}
+    if not out.get("change"):
+        return {}
+    if out.get("etype") not in ("竞品进展", "第三方评论"):
+        out["etype"] = "第三方评论"
+    if default_date and not out.get("date"):
+        out["date"] = default_date
+    if default_url and not out.get("url"):
+        out["url"] = default_url
+    return out
+
+
+def _sanitize_competitor_fields(f):
+    allowed = {
+        "asset", "company", "rights", "indication", "phase", "status", "since",
+        "lastUpdate", "watch", "indK", "tgt", "trialId", "readout", "impact",
+        "mechanism", "design", "result", "bench", "mapRule", "note", "pos", "posCo",
+    }
+    out = {k: v for k, v in (f or {}).items() if k in allowed and v not in (None, "")}
+    if not out.get("asset"):
+        return {}
+    if out.get("status") and out["status"] not in ("推进中", "完成未披露", "进展不明", "停滞", "终止", "已获批"):
+        out.pop("status", None)
+    return out
+
+
+def _sanitize_market_fields(target, f, default_src=""):
+    schema = {
+        "market.gtm": ({"lever", "detail", "src"}, ("lever", "detail")),
+        "market.assumptions": ({"a", "seg", "ev", "indep", "status", "src"}, ("a",)),
+        "market.pains": ({"tx", "seg", "who", "point", "data", "src"}, ("tx", "point")),
+        "market.studies": ({"name", "seg", "date", "sponsor", "sample", "timing", "findings", "bias", "src"}, ("name",)),
+        "market.voices": ({"who", "seg", "claim", "quote", "src"}, ("who", "claim")),
+        "market.analogs": ({"name", "claim", "fit", "misfit", "src"}, ("name",)),
+        "market.funnel": ({"seg", "layer", "n", "note", "src"}, ("layer",)),
+    }
+    if target not in schema:
+        return {}
+    allowed, req_keys = schema[target]
+    out = {k: v for k, v in (f or {}).items() if k in allowed and v not in (None, "")}
+    if "seg" in allowed and out.get("seg") not in ("男性", "女性", "男女合计"):
+        out["seg"] = "男女合计"
+    if target == "market.assumptions":
+        if out.get("indep") not in ("是", "否"):
+            out["indep"] = "否"
+        if out.get("status") not in ("待验证", "部分验证", "已验证", "被证伪"):
+            out["status"] = "待验证"
+    elif target == "market.studies" and "findings" in out:
+        if isinstance(out["findings"], str):
+            out["findings"] = [ln.strip() for ln in out["findings"].splitlines() if ln.strip()]
+        elif not isinstance(out["findings"], list):
+            out.pop("findings", None)
+    elif target == "market.voices" and out.get("who") not in ("医生", "患者", "KOL", "管理层", "投行"):
+        out["who"] = "投行"
+    elif target == "market.funnel" and "n" in out:
+        n = _to_opt_number(out["n"])
+        if n is not None:
+            out["n"] = n
+        else:
+            out.pop("n", None)
+    if default_src and "src" in allowed and not out.get("src"):
+        out["src"] = default_src
+    for rk in req_keys:
+        if not out.get(rk):
+            return {}
     return out
 
 
@@ -676,7 +865,30 @@ def normalize_proposal_items(raw_items, default_date="", default_src="", default
             "fields": {"title": t, "url": u} if u else {"title": t},
         })
 
-    for it in (raw_items or []):
+    def _expand_raw(items_seq):
+        expanded = []
+        for it in (items_seq or []):
+            if not isinstance(it, dict):
+                continue
+            target = str(it.get("target") or "").strip()
+            fields = it.get("fields")
+            if ("|" in target or target not in VALID_PROPOSAL_TARGETS) and isinstance(fields, dict):
+                sub_hits = []
+                for sub_k, sub_v in fields.items():
+                    if sub_k in VALID_PROPOSAL_TARGETS:
+                        if isinstance(sub_v, list):
+                            for elem in sub_v:
+                                if isinstance(elem, dict):
+                                    sub_hits.append({"action": it.get("action", "add"), "target": sub_k, "reason": it.get("reason", ""), "fields": elem})
+                        elif isinstance(sub_v, dict):
+                            sub_hits.append({"action": it.get("action", "add"), "target": sub_k, "reason": it.get("reason", ""), "fields": sub_v})
+                if sub_hits:
+                    expanded.extend(sub_hits)
+                    continue
+            expanded.append(it)
+        return expanded
+
+    for it in _expand_raw(raw_items):
         if not isinstance(it, dict):
             continue
         target = str(it.get("target") or "").strip()
@@ -685,8 +897,10 @@ def normalize_proposal_items(raw_items, default_date="", default_src="", default
         reason = str(it.get("reason") or "").strip()
 
         if target and isinstance(fields, dict) and fields:
+            if target not in VALID_PROPOSAL_TARGETS:
+                continue
             item_idx = it.get("index")
-            has_idx = isinstance(item_idx, int) and item_idx >= 0
+            has_idx = isinstance(item_idx, int) and not isinstance(item_idx, bool) and item_idx >= 0
             def _mk(tgt, rsn, flds):
                 obj = {"action": action if (action == "update" and has_idx) else "add", "target": tgt, "reason": rsn, "fields": flds}
                 if obj["action"] == "update":
@@ -696,11 +910,19 @@ def normalize_proposal_items(raw_items, default_date="", default_src="", default
             if target == "expect.views":
                 clean_f = _sanitize_view_fields(fields, "", default_date, default_src, default_url)
                 if clean_f.get("cat") and (clean_f.get("args") or clean_f.get("eff") or clean_f.get("frame")):
-                    out.append(_mk(target, reason or "提取自官方口径", clean_f))
+                    out.append(_mk(target, reason or "提取自核心预期", clean_f))
+            elif target == "expect.reads":
+                clean_f = _sanitize_read_fields(fields)
+                if clean_f and (action == "update" and has_idx or clean_f.get("cat")):
+                    out.append(_mk(target, reason or "更新读出预期门槛", clean_f))
             elif target == "expect.insights":
                 clean_f = _sanitize_insight_fields(fields, "", default_date, default_src, reason_fallback=reason)
                 if clean_f.get("claim") and (clean_f.get("evidence") or clean_f.get("sowhat")):
                     out.append(_mk(target, reason or "提取自核心洞见", clean_f))
+            elif target == "banks":
+                clean_f = _sanitize_bank_fields(fields, default_date, default_url)
+                if clean_f:
+                    out.append(_mk(target, reason or "提取自投行研报", clean_f))
             elif target == "sources":
                 _add_source(fields.get("title"), fields.get("url"), reason or "自动归档文献来源")
             elif target == "catalysts":
@@ -709,11 +931,23 @@ def normalize_proposal_items(raw_items, default_date="", default_src="", default
                 else:
                     clean_f = _sanitize_catalyst_fields(fields, default_date)
                     if clean_f.get("title"):
-                        out.append(_mk(target, reason or "会议披露新催化剂/时间窗", clean_f))
+                        out.append(_mk(target, reason or "披露新催化剂/时间窗", clean_f))
             elif target == "warn":
                 clean_f = _sanitize_warn_fields(fields, default_date, default_url)
                 if clean_f.get("title"):
-                    out.append(_mk(target, reason or "会议口径预警信号", clean_f))
+                    out.append(_mk(target, reason or "风险/口径预警信号", clean_f))
+            elif target == "compLog":
+                clean_f = _sanitize_comp_log_fields(fields, default_date, default_url)
+                if clean_f:
+                    out.append(_mk(target, reason or "竞品动态/第三方评论", clean_f))
+            elif target == "competitors":
+                clean_f = _sanitize_competitor_fields(fields)
+                if clean_f:
+                    out.append(_mk(target, reason or "竞品信息更新", clean_f))
+            elif target.startswith("market."):
+                clean_f = _sanitize_market_fields(target, fields, default_src)
+                if clean_f:
+                    out.append(_mk(target, reason or "市场与商业化信息", clean_f))
             else:
                 out.append(_mk(target, reason, fields))
             continue
@@ -938,9 +1172,9 @@ def _create_event_proposal(tk, t_doc, ev, facts, deep_text, call_gemini_fn, api_
         prompt = f"""请严格按照《生科标的研究台 genSpec》规范，将下面 {tk} 刚刚发布的官方动态抽取为 JSON 格式的「待审核提案 items」。
 ⚠️ 铁律：
 1. 严格保留数字、剂量、时间点、样本量、对照组、金额、股数、价格与括号出处（如 `（公司8-K {ev_date[5:].replace('-','/')}）`），绝不编造！
-2. 涉及风险预警写进 target="warn"；内部人 Form 4 写进 target="insiders"；重要洞见写进 target="expect.insights"（必填 topic/claim/evidence/sowhat，其中 sowhat 以 "AI 判断：" 开头）；若公告披露了全新的独立催化剂或需要新建催化剂（现有名称：{json.dumps(cat_titles[:6], ensure_ascii=False)}，既有排期已自动联动，勿重复新建同名项），写进 target="catalysts"（若原文含具体钟点，同步换算 UTC 填入 fields.atUtc 与 fields.timePlan）。
-3. 每项格式：{{"action":"add","target":"warn|insiders|expect.insights|catalysts","reason":"一句话依据","fields":{{...}}}}。
-4. 只返回 JSON 对象：{{"items":[...]}}。若无实质结构化条目，返回 {{"items":[]}}。
+2. 每条 item 的 `target` 只能取单个合法模块名之一：`"warn"`、`"insiders"`、`"expect.insights"`、`"catalysts"`，**严禁使用 `|` 拼接多个模块**！
+   - 风险预警写 `target="warn"`；内部人 Form 4 写 `target="insiders"`；重要洞见写 `target="expect.insights"`（必填 `topic/claim/evidence/sowhat`）；全新独立催化剂（现有名称：{json.dumps(cat_titles[:6], ensure_ascii=False)}，勿重复新建同名项）写 `target="catalysts"`（若含具体钟点，同步换算 UTC 填入 `fields.atUtc` 与 `fields.timePlan`）。
+3. 返回格式：{{"items":[{{"action":"add","target":"expect.insights","reason":"一句话依据","fields":{{...}}}}]}}。若无实质条目返回 {{"items":[]}}。
 
 【来源】：{ev.get('source','')} | 日期：{ev_date} | 链接：{url}
 【标题】：{facts.get('title_cn','')} ({ev.get('title','')})
@@ -989,10 +1223,13 @@ def sync_vault_doc_to_desk(
     call_gemini_fn,
     deadline=None,
     timeout=8,
+    existing_prop_id=None,
+    preserve_created_at=None,
+    skip_alert=False,
 ):
     """
     能力 C：Google Drive 投研库完成新文件双语 PDF 翻译后，
-    向研究台发送未读提醒并按 genSpec 生成一条 pending proposals 待审核单。
+    向研究台发送未读提醒并按 V2 全模块规则生成一条 pending proposals 待审核单。
     """
     if not is_enabled():
         return False
@@ -1008,37 +1245,82 @@ def sync_vault_doc_to_desk(
     bj_today = _today_bj()
 
     # 1. 先给研究台顶部 alerts 发一条新资料提示（含双语对照 PDF 直达链接）
-    alerts = list(t_doc.get("alerts") or [])
-    alert_title = f"云盘新译文献入库：{fname[:75]}"
-    if not _is_dup_item(alerts, pdf_link, alert_title):
-        alerts.insert(0, {
-            "date": bj_today,
-            "kind": "资料库",
-            "level": "中",
-            "read": "no",
-            "title": alert_title,
-            "detail": f"【{role_label}】已生成左英右中对照 PDF 并提炼核心结构化提案（待审核）：{re.sub(r'\\s+', ' ', str(summary or ''))[:220]}",
-            "url": pdf_link or raw_link or "",
-        })
-        t_doc["alerts"] = alerts[:80]
-        patch_doc("tickers", tk, t_doc, timeout=timeout)
+    if not skip_alert:
+        alerts = list(t_doc.get("alerts") or [])
+        alert_title = f"云盘新译文献入库：{fname[:75]}"
+        if not _is_dup_item(alerts, pdf_link, alert_title):
+            alerts.insert(0, {
+                "date": bj_today,
+                "kind": "资料库",
+                "level": "中",
+                "read": "no",
+                "title": alert_title,
+                "detail": f"【{role_label}】已生成左英右中对照 PDF 并提炼核心结构化提案（待审核）：{re.sub(r'\\s+', ' ', str(summary or ''))[:220]}",
+                "url": pdf_link or raw_link or "",
+            })
+            t_doc["alerts"] = alerts[:80]
+            patch_doc("tickers", tk, t_doc, timeout=timeout)
 
     if deadline and deadline - time.time() < 35:
         return True
 
-    # 2. 调用 Gemini 将文献拆解为严格符合 genSpec 的待审核 proposals
-    cat_titles = [c.get("title") for c in (t_doc.get("catalysts") or []) if c.get("title")]
+    # 2. 构造标的现有 V2 数据摘要，注入 Prompt 供模型查重与对齐 cat
+    existing_brief = {
+        "catalysts": [
+            {"i": i, "title": c.get("title", ""), "date": c.get("date", ""), "label": c.get("label", ""), "status": c.get("status", "")}
+            for i, c in enumerate(t_doc.get("catalysts") or [])
+        ][:18],
+        "expect.reads": [
+            {"i": i, "cat": r.get("cat", ""), "short": r.get("short", ""), "co": str(r.get("co", ""))[:120], "sell": str(r.get("sell", ""))[:120]}
+            for i, r in enumerate(((t_doc.get("expect") or {}).get("reads")) or [])
+        ][:12],
+        "banks": [
+            {"i": i, "date": b.get("date", ""), "firm": b.get("firm", ""), "rating": b.get("rating", ""), "ptNew": b.get("ptNew")}
+            for i, b in enumerate(t_doc.get("banks") or [])
+        ][:8],
+        "competitors": [
+            {"i": i, "asset": c.get("asset", ""), "company": c.get("company", "")}
+            for i, c in enumerate(t_doc.get("competitors") or [])
+        ][:12],
+        "market.gtm": [
+            {"lever": g.get("lever", ""), "src": g.get("src", "")}
+            for g in (((t_doc.get("market") or {}).get("gtm")) or [])
+        ][:8],
+        "market.assumptions": [
+            {"a": str(a.get("a", ""))[:80], "seg": a.get("seg", "")}
+            for a in (((t_doc.get("market") or {}).get("assumptions")) or [])
+        ][:8],
+    }
+    cat_titles = [c["title"] for c in existing_brief["catalysts"] if c.get("title")]
     is_internal = "内部" in str(role_label)
     side_hint = "公司" if is_internal else "投行"
-    excerpt = str(bilingual_md or summary or "")[:12000]
+    excerpt = str(bilingual_md or summary or "")[:18000]
 
-    prompt = f"""请严格按照《生科标的研究台 genSpec》与【第 0 条严谨无损铁律】，把下面刚翻译好的 {tk} 文献拆解为研究台 `proposals` JSON。
-⚠️ 铁律要求：
-1. 绝对严谨无损：必须保留原文所有样本量(n=)、剂量组、评估周数、终点定义、对照组数值、统计 p 值、时间窗口与出处，原文没写的口径写「未说明」，严禁脑补或压缩丢失细节！
-2. `expect.views` 的 `fields` 精确键名：`cat`（必须优先选用：{json.dumps(cat_titles[:6], ensure_ascii=False)}）、`side`（`"{side_hint}"`）、`src`、`date`、`venue`、`eff`（数字/门槛预期）、`frame`（定调）、`args`（核心论点与全文细节）、`safety`、`focus`、`full`（`"是"`）、`url`（`"{pdf_link or raw_link}"`）。
-3. 投行研报还应抽取 `banks`（`date`, `firm`, `action`, `rating`, `ptOld`, `ptNew`, `bullV`, `bearV`, `pos`, `peak`, `peakBasis`, `thesis`, `assumptions`）与 `expect.insights`（`topic` 仅限 `"医生与患者"|"疗效门槛"|"竞争格局"|"安全与给药"|"商业化"|"管理层可信度"`、`claim`、`evidence`、`sowhat` 以 `AI 判断：` 开头、`src`、`date`、`mod`）。
-4. 顺便产出 1 条 `sources`（`fields` 仅含 `title` 与 `url`：`"{pdf_link}"`）。
-5. 仅输出 JSON 对象：{{"items": [{{"action":"add","target":"expect.views|banks|expect.insights|sources|catalysts","reason":"提取自 {fname}","fields":{{...}}}}]}}。
+    prompt = f"""你是《生科标的研究台 V2》的投研资料结构化引擎。请根据研究台 V2 规则与【第 0 条严谨无损铁律】，把下面 {tk} 文献拆解为可写入各模块的独立 `items` 数组。
+
+⚠️ 严格规则（务必逐条遵守）：
+1. **每条 item 只能对应 1 个模块**，`target` 必须是以下单个字符串之一，**严禁用 `|` 拼接多个模块，也严禁在 `fields` 里嵌套模块数组**：
+   - `"banks"`：投行评级与估值（`date`, `firm`, `action` 仅限 催化剂观察/首次覆盖/上调评级/下调评级/重申/上调目标价/下调目标价/停止覆盖, `rating`, `ptOld` 纯数字, `ptNew` 纯数字, `bullV` 纯数字, `bearV` 纯数字, `analyst`, `pos`, `peak`, `peakBasis`, `method`, `thesis`, `assumptions`, `basisSrc`, `url`；⚠️ `ptOld/ptNew/bullV/bearV` 没写具体美元数字就省略，文字情景写进 `assumptions`）
+   - `"expect.views"`：预期来源（`cat` 必须严格选用现有读出名：{json.dumps(cat_titles[:8], ensure_ascii=False)}；`side` 填 `"{side_hint}"`；`src`；`date`；`venue`；`eff` 数字+口径；`frame` 定调；`args` 核心论点；`safety`；`focus`；`tone` 极度乐观/乐观/中性/谨慎/悲观；`full` 填 `"是"`；`url` 填 `"{pdf_link or raw_link}"`）
+   - `"expect.reads"`：仅当原文写明**明确数字门槛**且现有 `expect.reads` 的 `sell`/`co` 尚无该数字时，用 `action:"update"` + `index` 补充 `sell`（或 `co`）并标出处
+   - `"expect.insights"`：脱离单次读出的重要洞见（`topic` 仅限 `"医生与患者"|"疗效门槛"|"竞争格局"|"安全与给药"|"商业化"|"管理层可信度"`、`claim`、`evidence`、`sowhat` 只写原文结论、`src`、`date`、`mod` 只能填 `""` 或 `"comp"`/`"mkt"`/`"bv"`/`"ins"`/`"warn"`/`"bench"`，**禁止填人名**）
+   - `"market.gtm"` / `"market.assumptions"` / `"market.pains"` / `"market.studies"` / `"market.voices"` / `"market.analogs"`：当文献包含商业化路径（如 DTC）、关键商业假设、现有治疗痛点、调研证据、医生/KOL 观点或类比市场，且「现有数据」尚无记录时补充（均需标 `seg`："男性"|"女性"|"男女合计" 及 `src`）
+   - `"compLog"`：文献中提到的竞品最新数据或对比评价（`date`, `asset`, `etype` 投行研报转述填 `"第三方评论"`, `change`, `impact`）
+   - `"catalysts"`：**先比对下方「现有数据.catalysts」**，已有催化剂绝对不要重复新建！仅当文献披露了现有清单完全没有的全新催化剂时才新建（`title`, `short`, `tier`, `owner`, `type`, `date` 为 `YYYY-MM-DD`, `label`, `confirmed`）
+   - `"warn"`：仅当文献指出与公司既往口径矛盾、推迟或重大风险时记录（`date`, `type`, `level`, `title`, `before`, `after`, `detail`）
+   - `"sources"`：必产 1 条文献来源卡（`fields`: `{{"title": "{fname}", "url": "{pdf_link or raw_link}"}}`）
+2. 严谨无损：保留原文样本量(n=)、剂量组、评估周数、终点定义、对照组数值、统计 p 值、时间窗口；未提及的口径写「未说明」，严禁编造；不覆盖既有 SEC 财务正式数据。
+3. 只返回如下格式的 JSON 对象（注意每个模块各自一条元素）：
+{{
+  "items": [
+    {{"action": "add", "target": "banks", "reason": "提取投行评级与目标价", "fields": {{"date": "2026-11-12", "firm": "示例投行", "action": "重申", "rating": "Buy", "ptNew": 16}}}},
+    {{"action": "add", "target": "expect.views", "reason": "提取 13 周读出预期", "fields": {{"cat": "...", "side": "{side_hint}", "src": "...", "date": "2026-11-12", "eff": "...", "args": "..."}}}},
+    {{"action": "add", "target": "sources", "reason": "自动归档双语对照文献", "fields": {{"title": "{fname}", "url": "{pdf_link or raw_link}"}}}}
+  ]
+}}
+
+【{tk} 现有研究台数据（查重基准）】：
+{json.dumps(existing_brief, ensure_ascii=False)}
 
 【文献名称】：{fname}
 【口径分类】：{role_label}
@@ -1059,15 +1341,17 @@ def sync_vault_doc_to_desk(
         )
         if not items:
             return True
-        prop_id = "vault_" + tk.lower() + "_" + hashlib.sha1(f"{fname}_{pdf_link}".encode("utf-8")).hexdigest()[:12]
+        prop_id = existing_prop_id or (
+            "vault_" + tk.lower() + "_" + hashlib.sha1(f"{fname}_{pdf_link}".encode("utf-8")).hexdigest()[:12]
+        )
         prop_doc = {
             "id": prop_id,
             "sym": tk,
             "status": "pending",
             "source": f"Google Drive 投研库 · {role_label}",
             "note": f"自动解析自《{fname}》（附双语对照 PDF）",
-            "createdAt": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-            "items": items[:12],
+            "createdAt": preserve_created_at or datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            "items": items[:20],
         }
         patch_doc("proposals", prop_id, prop_doc, timeout=timeout)
     except Exception as ve:
