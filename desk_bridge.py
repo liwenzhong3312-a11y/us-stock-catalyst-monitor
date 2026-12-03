@@ -27,6 +27,9 @@ import urllib.request
 
 PROJECT_ID = os.environ.get("FIREBASE_PROJECT_ID") or "biotech-desk-neo664"
 DATABASE_ID = "(default)"
+SPREADSHEET_ID = os.environ.get(
+    "SPREADSHEET_ID", "1pIKfEy9UNPs32W5gBFJu3N5doqU-SKCvIBDjX-TMwGQ"
+)
 
 _TOKEN_CACHE = {"token": "", "exp": 0.0}
 _TICKER_CACHE = {"ts": 0.0, "docs": {}, "comp_map": {}}
@@ -1233,8 +1236,6 @@ def sync_vault_doc_to_desk(
     """
     if not is_enabled():
         return False
-    if deadline and deadline - time.time() < 45:
-        return False
 
     tk = str(ticker or "").upper().strip()
     docs, _ = _refresh_caches(timeout=4)
@@ -1244,7 +1245,7 @@ def sync_vault_doc_to_desk(
     t_doc = get_doc("tickers", tk, timeout=timeout) or docs[tk]
     bj_today = _today_bj()
 
-    # 1. 先给研究台顶部 alerts 发一条新资料提示（含双语对照 PDF 直达链接）
+    # 1. 先给研究台顶部 alerts 发一条新资料提示（耗时 <1s，即使临近 deadline 也先送达）
     if not skip_alert:
         alerts = list(t_doc.get("alerts") or [])
         alert_title = f"云盘新译文献入库：{fname[:75]}"
@@ -1261,8 +1262,9 @@ def sync_vault_doc_to_desk(
             t_doc["alerts"] = alerts[:80]
             patch_doc("tickers", tk, t_doc, timeout=timeout)
 
-    if deadline and deadline - time.time() < 35:
-        return True
+    if deadline and deadline - time.time() < 25:
+        print(f"[INFO] Deferring vault proposal extraction for {tk} ({fname}) to next self-heal pass.")
+        return False
 
     # 2. 构造标的现有 V2 数据摘要，注入 Prompt 供模型查重与对齐 cat
     existing_brief = {
@@ -1331,7 +1333,7 @@ def sync_vault_doc_to_desk(
     try:
         raw, _ = call_gemini_fn(api_keys, prompt, expect_json=True, deep_thinking=True)
         if not raw:
-            return True
+            return False
         parsed = _parse_json_safe(raw)
         items = normalize_proposal_items(
             parsed.get("items") or [],
@@ -1340,7 +1342,7 @@ def sync_vault_doc_to_desk(
             default_url=pdf_link or raw_link or "",
         )
         if not items:
-            return True
+            return False
         prop_id = existing_prop_id or (
             "vault_" + tk.lower() + "_" + hashlib.sha1(f"{fname}_{pdf_link}".encode("utf-8")).hexdigest()[:12]
         )
@@ -1354,9 +1356,136 @@ def sync_vault_doc_to_desk(
             "items": items[:20],
         }
         patch_doc("proposals", prop_id, prop_doc, timeout=timeout)
+        return True
     except Exception as ve:
         print(f"[WARN] Vault proposal sync failed for {tk} ({fname}): {ve}")
-    return True
+        return False
+
+
+def _extract_drive_file_id(url):
+    s = str(url or "").strip()
+    m = re.search(r"/file/d/([A-Za-z0-9_-]{10,})", s)
+    if m:
+        return m.group(1)
+    m2 = re.search(r"[?&]id=([A-Za-z0-9_-]{10,})", s)
+    return m2.group(1) if m2 else ""
+
+
+def find_unsynced_vault_candidates(access_token, lookback_days=7, timeout=10):
+    """只读巡检近 N 天内已入 Google Sheet Vault 表但缺失 Firestore proposals 的记录。"""
+    if not is_enabled():
+        return []
+    docs, _ = _refresh_caches(timeout=6)
+    all_props = list_collection("proposals", timeout=timeout)
+
+    sheet_url = f"https://sheets.googleapis.com/v4/spreadsheets/{SPREADSHEET_ID}/values/Vault!A2:I500"
+    req = urllib.request.Request(sheet_url, headers={"Authorization": f"Bearer {access_token}"})
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        rows = json.loads(resp.read().decode("utf-8")).get("values", [])
+
+    cutoff_dt = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=8) - datetime.timedelta(days=lookback_days)).strftime("%Y-%m-%d")
+    candidates = []
+    seen_prop_ids = set()
+    for row in reversed(rows):
+        if len(row) < 6:
+            continue
+        ts_str = str(row[0] or "").strip()
+        if ts_str[:10] < cutoff_dt:
+            continue
+        tk = str(row[1] or "").strip().upper()
+        if not tk or tk not in docs:
+            continue
+        role_label = str(row[2] or "").strip()
+        fname = str(row[3] or "").strip()
+        summary = str(row[4] or "").strip()
+        pdf_link = str(row[5] or "").strip()
+        raw_link = str(row[7] or "").strip() if len(row) > 7 else ""
+        if not fname:
+            continue
+        prop_id = "vault_" + tk.lower() + "_" + hashlib.sha1(f"{fname}_{pdf_link}".encode("utf-8")).hexdigest()[:12]
+        if prop_id in all_props or prop_id in seen_prop_ids:
+            continue
+        already_by_name = any(
+            pid.startswith("vault_")
+            and str(pdoc.get("sym") or "").upper() == tk
+            and fname in str(pdoc.get("note") or "")
+            for pid, pdoc in all_props.items()
+        )
+        if already_by_name:
+            continue
+        seen_prop_ids.add(prop_id)
+        candidates.append({
+            "prop_id": prop_id,
+            "ticker": tk,
+            "role_label": role_label,
+            "fname": fname,
+            "summary": summary,
+            "pdf_link": pdf_link,
+            "raw_link": raw_link,
+            "ts": ts_str,
+        })
+    return candidates
+
+
+def reconcile_unsynced_vault_docs_to_desk(
+    access_token,
+    api_keys,
+    call_gemini_fn,
+    download_bytes_fn,
+    deadline=None,
+    max_reconcile=2,
+    lookback_days=7,
+):
+    """云端断点自愈：自动补齐近 N 天已写入 Vault 表但尚未进入研究台 proposals 的文献。"""
+    if not is_enabled() or not api_keys:
+        return 0
+    if deadline and deadline - time.time() < 55:
+        return 0
+    try:
+        candidates = find_unsynced_vault_candidates(access_token, lookback_days=lookback_days)
+    except Exception as e:
+        print(f"[WARN] reconcile_unsynced_vault_docs_to_desk scan failed: {e}")
+        return 0
+
+    healed = 0
+    for c in candidates[:max_reconcile]:
+        if deadline and deadline - time.time() < 45:
+            break
+        tk = c["ticker"]
+        fname = c["fname"]
+        full_txt = ""
+        fid = _extract_drive_file_id(c["raw_link"]) or _extract_drive_file_id(c["pdf_link"])
+        if fid and download_bytes_fn:
+            try:
+                raw_bytes = download_bytes_fn(access_token, {"id": fid, "mimeType": "application/pdf"})
+                if raw_bytes[:4] == b"%PDF":
+                    import pymupdf
+                    doc = pymupdf.open(stream=raw_bytes, filetype="pdf")
+                    full_txt = "\n".join(pg.get_text("text") for pg in doc)
+                else:
+                    full_txt = raw_bytes.decode("utf-8", errors="replace")
+            except Exception as de:
+                print(f"[WARN] Self-heal download failed for {fname}, falling back to summary: {de}")
+        if not full_txt or len(full_txt.strip()) < 80:
+            full_txt = c["summary"]
+
+        ok = sync_vault_doc_to_desk(
+            ticker=tk,
+            role_label=c["role_label"],
+            fname=fname,
+            summary=c["summary"],
+            bilingual_md=full_txt,
+            pdf_link=c["pdf_link"],
+            raw_link=c["raw_link"],
+            api_keys=api_keys,
+            call_gemini_fn=call_gemini_fn,
+            deadline=deadline,
+            existing_prop_id=c["prop_id"],
+        )
+        if ok:
+            healed += 1
+            print(f"[INFO] Self-healed missing Desk proposal for {tk}: {fname}")
+    return healed
 
 
 def _norm_conf_key(text):

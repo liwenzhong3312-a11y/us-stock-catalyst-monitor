@@ -2821,7 +2821,7 @@ def main(duration_minutes=0):
 
                 time.sleep(5)
             if bg_thread is not None and bg_thread.is_alive():
-                bg_thread.join(timeout=15)
+                bg_thread.join(timeout=50)
             print("[INFO] Monitor run completed cleanly.")
         finally:
             trigger_next_github_relay(config)

@@ -41,8 +41,8 @@ VAULT_MODELS = [
 ]
 
 VAULT_DEEP_MODELS = [
-    "gemini-4-hydrogen",
     "gemini-3-flash-preview",
+    "gemini-4-hydrogen",
     "gemini-3.5-flash-lite",
     "gemini-3.1-flash-lite",
     "gemini-flash-lite-latest",
@@ -889,6 +889,42 @@ def convert_office_file_to_pdf_bytes(access_token, file_meta):
             pass
 
 
+def _drive_urlopen_read(req_or_factory, timeout=60, max_attempts=4):
+    """对 Drive 文件下载/导出/上传请求提供 403 rateLimitExceeded、429 与 5xx 指数退避重试。"""
+    for attempt in range(max_attempts):
+        req = req_or_factory() if callable(req_or_factory) else req_or_factory
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return resp.read()
+        except urllib.error.HTTPError as e:
+            if attempt < max_attempts - 1:
+                if e.code in (429, 500, 502, 503, 504):
+                    wait_s = 2 * (2 ** attempt)
+                    print(f"[WARN] Drive HTTP {e.code}, backing off {wait_s}s (attempt {attempt + 1}/{max_attempts})...")
+                    time.sleep(wait_s)
+                    continue
+                if e.code == 403:
+                    err_bytes = b""
+                    try:
+                        err_bytes = e.read()
+                    except Exception:
+                        pass
+                    err_txt = err_bytes.decode("utf-8", errors="replace")
+                    if any(k in err_txt for k in ("rateLimitExceeded", "userRateLimitExceeded", "Quota exceeded")):
+                        wait_s = 2 * (2 ** attempt)
+                        print(f"[WARN] Drive 403 rate limit hit, backing off {wait_s}s (attempt {attempt + 1}/{max_attempts})...")
+                        time.sleep(wait_s)
+                        continue
+                    raise urllib.error.HTTPError(
+                        e.url, e.code, e.msg, e.hdrs, io.BytesIO(err_bytes)
+                    ) from e
+            raise
+        except Exception:
+            if attempt == max_attempts - 1:
+                raise
+            time.sleep(2 * (attempt + 1))
+
+
 def download_drive_file_bytes(access_token, file_meta):
     file_id = file_meta["id"]
     mime = file_meta.get("mimeType", "")
@@ -903,8 +939,7 @@ def download_drive_file_bytes(access_token, file_meta):
     req = urllib.request.Request(
         url, headers={"Authorization": f"Bearer {access_token}"}
     )
-    with urllib.request.urlopen(req, timeout=60) as resp:
-        return resp.read()
+    return _drive_urlopen_read(req, timeout=60)
 
 
 def call_gemini_with_rotation(
@@ -948,7 +983,7 @@ def call_gemini_with_rotation(
                 "contents": [{"parts": parts}],
                 "generationConfig": gen_cfg,
             }
-            req_timeout = 35 if model in ("gemini-4-hydrogen", "gemini-3.5-flash") else 90
+            req_timeout = 20 if model in ("gemini-4-hydrogen", "gemini-3.5-flash") else 90
             try:
                 resp = http_json(url, method="POST", payload=payload, timeout=req_timeout)
                 _KEY_INDEX = (_KEY_INDEX + attempt + 1) % len(keys)
@@ -971,7 +1006,8 @@ def call_gemini_with_rotation(
                     rate_limit_hits += 1
                     if e.code == 503:
                         overload_hits += 1
-                        if overload_hits >= 2:
+                        fast_limit = 1 if model in ("gemini-4-hydrogen", "gemini-3.5-flash") else 2
+                        if overload_hits >= fast_limit:
                             _MODEL_COOLDOWN_UNTIL[model] = time.time() + 180
                             print(f"[INFO] Vault fast-cooling overloaded model {model} for 180s.")
                             break
@@ -981,7 +1017,8 @@ def call_gemini_with_rotation(
                 print(f"[WARN] Gemini key#{attempt+1} model {model} error: {e}")
                 if isinstance(e, TimeoutError) or "timed out" in str(e).lower():
                     overload_hits += 1
-                    if overload_hits >= 2:
+                    fast_limit = 1 if model in ("gemini-4-hydrogen", "gemini-3.5-flash") else 2
+                    if overload_hits >= fast_limit:
                         _MODEL_COOLDOWN_UNTIL[model] = time.time() + 180
                         print(f"[INFO] Vault fast-cooling overloaded model {model} for 180s.")
                         break
@@ -1624,27 +1661,20 @@ def upload_pdf_bytes_to_drive(
         upload_url = "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name,webViewLink"
         method = "POST"
 
-    pdf_info = None
-    for attempt in range(3):
-        try:
-            req_pdf = urllib.request.Request(
-                upload_url,
-                data=pdf_multipart,
-                headers={
-                    "Authorization": f"Bearer {access_token}",
-                    "Content-Type": f"multipart/related; boundary={boundary}",
-                },
-                method=method,
-            )
-            with urllib.request.urlopen(req_pdf, timeout=90) as resp:
-                pdf_info = json.loads(resp.read().decode("utf-8"))
-            if pdf_info and "id" in pdf_info:
-                break
-        except urllib.error.HTTPError as e:
-            if attempt < 2 and e.code in (500, 502, 503, 504):
-                time.sleep(3 * (attempt + 1))
-                continue
-            raise
+    raw_resp = _drive_urlopen_read(
+        lambda: urllib.request.Request(
+            upload_url,
+            data=pdf_multipart,
+            headers={
+                "Authorization": f"Bearer {access_token}",
+                "Content-Type": f"multipart/related; boundary={boundary}",
+            },
+            method=method,
+        ),
+        timeout=90,
+        max_attempts=4,
+    )
+    pdf_info = json.loads(raw_resp.decode("utf-8"))
 
     pdf_link = pdf_info.get(
         "webViewLink", f"https://drive.google.com/file/d/{pdf_info['id']}/view"
@@ -1675,38 +1705,33 @@ def create_bilingual_doc_and_pdf_in_drive(access_token, output_folder_id, base_t
     ).encode("utf-8")
 
     upload_url = "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name,webViewLink"
-    doc_info = None
-    for attempt in range(3):
-        try:
-            req = urllib.request.Request(
-                upload_url,
-                data=body_parts,
-                headers={
-                    "Authorization": f"Bearer {access_token}",
-                    "Content-Type": f"multipart/related; boundary={boundary}",
-                },
-                method="POST",
-            )
-            with urllib.request.urlopen(req, timeout=60) as resp:
-                doc_info = json.loads(resp.read().decode("utf-8"))
-            if doc_info and "id" in doc_info:
-                break
-        except urllib.error.HTTPError as e:
-            if attempt < 2 and e.code in (500, 502, 503, 504):
-                time.sleep(3 * (attempt + 1))
-                continue
-            raise
+    raw_doc = _drive_urlopen_read(
+        lambda: urllib.request.Request(
+            upload_url,
+            data=body_parts,
+            headers={
+                "Authorization": f"Bearer {access_token}",
+                "Content-Type": f"multipart/related; boundary={boundary}",
+            },
+            method="POST",
+        ),
+        timeout=60,
+        max_attempts=4,
+    )
+    doc_info = json.loads(raw_doc.decode("utf-8"))
 
     doc_id = doc_info["id"]
 
     try:
         # 导出为原生 PDF 二进制流
         export_url = f"https://www.googleapis.com/drive/v3/files/{doc_id}/export?mimeType=application/pdf"
-        req_exp = urllib.request.Request(
-            export_url, headers={"Authorization": f"Bearer {access_token}"}
+        pdf_bytes = _drive_urlopen_read(
+            lambda: urllib.request.Request(
+                export_url, headers={"Authorization": f"Bearer {access_token}"}
+            ),
+            timeout=60,
+            max_attempts=4,
         )
-        with urllib.request.urlopen(req_exp, timeout=60) as resp:
-            pdf_bytes = resp.read()
     finally:
         # 立即删除临时渲染用的 Google Doc，确保只留下一份 PDF
         try:
@@ -1733,27 +1758,20 @@ def create_bilingual_doc_and_pdf_in_drive(access_token, output_folder_id, base_t
         f"Content-Type: application/pdf\r\n\r\n"
     ).encode("utf-8") + pdf_bytes + f"\r\n--{boundary}--\r\n".encode("utf-8")
 
-    pdf_info = None
-    for attempt in range(3):
-        try:
-            req_pdf = urllib.request.Request(
-                upload_url,
-                data=pdf_multipart,
-                headers={
-                    "Authorization": f"Bearer {access_token}",
-                    "Content-Type": f"multipart/related; boundary={boundary}",
-                },
-                method="POST",
-            )
-            with urllib.request.urlopen(req_pdf, timeout=60) as resp:
-                pdf_info = json.loads(resp.read().decode("utf-8"))
-            if pdf_info and "id" in pdf_info:
-                break
-        except urllib.error.HTTPError as e:
-            if attempt < 2 and e.code in (500, 502, 503, 504):
-                time.sleep(3 * (attempt + 1))
-                continue
-            raise
+    raw_pdf = _drive_urlopen_read(
+        lambda: urllib.request.Request(
+            upload_url,
+            data=pdf_multipart,
+            headers={
+                "Authorization": f"Bearer {access_token}",
+                "Content-Type": f"multipart/related; boundary={boundary}",
+            },
+            method="POST",
+        ),
+        timeout=60,
+        max_attempts=4,
+    )
+    pdf_info = json.loads(raw_pdf.decode("utf-8"))
 
     pdf_link = pdf_info.get("webViewLink", f"https://drive.google.com/file/d/{pdf_info['id']}/view")
     return pdf_link, pdf_link
@@ -1834,7 +1852,7 @@ def sync_drive_vault(
     for fmeta in sync_files:
         if processed_count >= max_files_per_pass:
             break
-        if deadline and time.time() > deadline:
+        if deadline and deadline - time.time() < 120:
             break
         if is_translated_or_temp_file(fmeta["name"]):
             continue
@@ -1968,7 +1986,7 @@ def sync_drive_vault(
     ) in pending_candidates:
         if processed_count >= max_files_per_pass:
             break
-        if deadline and time.time() > deadline:
+        if deadline and deadline - time.time() < 120:
             break
         fname = fmeta["name"]
         base_name = os.path.splitext(fname)[0]
@@ -2106,5 +2124,19 @@ def sync_drive_vault(
         except Exception as e:
             _FAILED_FILE_IDS_THIS_PROCESS.add(fmeta["id"])
             print(f"[WARN] Vault file process failed for {fname}: {e}")
+
+    # 云盘 -> 研究台断点自动自愈：自动补齐近 7 天已入 Vault 表但尚未进入 Firestore proposals 的文献
+    if not deadline or deadline - time.time() >= 55:
+        try:
+            import desk_bridge
+            desk_bridge.reconcile_unsynced_vault_docs_to_desk(
+                access_token,
+                api_keys,
+                call_gemini_with_rotation,
+                download_drive_file_bytes,
+                deadline=deadline,
+            )
+        except Exception as re_err:
+            print(f"[WARN] Vault->Desk reconciliation skipped: {re_err}")
 
     return knowledge_by_ticker
