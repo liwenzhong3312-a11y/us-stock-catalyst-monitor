@@ -39,21 +39,21 @@ SPREADSHEET_ID = os.environ.get(
 )
 SEC_USER_AGENT = "AntigravityBiotechMonitor/3.0 (neo664939@gmail.com)"
 
+# 模型清单按 2026-12-02 对全部 Key 实测可用性维护：2.5 系列已下线(404)，3.6-flash 过慢(~50s)；新增/改动前必须先逐个实测
 GEMINI_TRIAGE_MODELS = [
-    "gemini-2.5-flash",
     "gemini-3-flash-preview",
-    "gemini-flash-latest",
-    "gemini-2.5-flash-lite",
-    "gemini-flash-lite-latest",
+    "gemini-3.1-flash-lite",
+    "gemini-3.5-flash-lite",
     "gemini-3.5-flash",
+    "gemini-flash-lite-latest",
 ]
 
 GEMINI_DEEP_MODELS = [
-    "gemini-2.5-flash",
     "gemini-3-flash-preview",
-    "gemini-flash-latest",
-    "gemini-2.5-flash-lite",
+    "gemini-3.5-flash",
+    "gemini-3.1-pro-preview",
     "gemini-pro-latest",
+    "gemini-3.1-flash-lite",
 ]
 
 
@@ -1773,6 +1773,10 @@ def call_gemini(api_key, prompt, expect_json=False, use_search=False, deep_think
                         return text, label
             except urllib.error.HTTPError as e:
                 print(f"[WARN] Gemini key#{attempt+1} model {model} HTTP {e.code}: {e}")
+                if e.code == 404:
+                    _MODEL_COOLDOWN_UNTIL[model] = float("inf")
+                    print(f"[WARN] Gemini model {model} returned 404 (已下线)，本次运行内永久跳过。")
+                    break
                 if e.code in (429, 503):
                     rate_limit_hits += 1
                     time.sleep(0.5)
@@ -1791,7 +1795,7 @@ def translate_title_fallback(title, api_key):
     if not title:
         return ""
     prompt = f"请将以下美股生物医药通告标题直译为一句精炼中文标题（不要多余解释，只输出中文标题）：\n{title}"
-    text, _ = call_gemini(api_key, prompt, expect_json=False, models=["gemini-3.6-flash", "gemini-3.5-flash", "gemini-3.5-flash-lite", "gemini-flash-lite-latest"])
+    text, _ = call_gemini(api_key, prompt, expect_json=False, models=["gemini-3.1-flash-lite", "gemini-3.5-flash-lite", "gemini-3-flash-preview", "gemini-flash-lite-latest"])
     if text:
         cleaned = re.sub(r"^[\*\"'“”‘’\s]+|[\*\"'“”‘’\s]+$", "", text.strip())
         if cleaned and re.search(r"[\u4e00-\u9fa5]", cleaned):
@@ -2703,14 +2707,28 @@ def main(duration_minutes=0):
             nonlocal vault_knowledge
             try:
                 from vault_sync import sync_drive_vault
+                portfolio_snapshot = list(portfolio)
                 vault_knowledge = sync_drive_vault(
                     access_token,
                     config,
-                    portfolio,
+                    portfolio_snapshot,
                     send_pushplus_fn=send_pushplus,
                     deadline=end_time - 25,
                     max_files_per_pass=3,
                 )
+                existing_tks = {str(s.get("ticker") or "").upper() for s in portfolio}
+                for item in portfolio_snapshot:
+                    tk_new = str(item.get("ticker") or "").upper()
+                    if tk_new and tk_new not in existing_tks:
+                        portfolio.append(item)
+                        existing_tks.add(tk_new)
+            except urllib.error.HTTPError as ve:
+                err_snippet = ""
+                try:
+                    err_snippet = ve.read().decode("utf-8", errors="replace")[:240]
+                except Exception:
+                    pass
+                print(f"[WARN] Periodic vault sync check error: {ve} {err_snippet}")
             except Exception as ve:
                 print(f"[WARN] Periodic vault sync check error: {ve}")
             if time.time() < end_time - 300:
@@ -2772,9 +2790,10 @@ def main(duration_minutes=0):
                             process_single_event(ev, config, access_token, vault_knowledge, processed_ids, processed_titles)
 
                     try:
+                        import desk_bridge
                         desk_bridge.record_ir_heartbeat([s.get("ticker") for s in portfolio if s.get("ticker")])
-                    except Exception:
-                        pass
+                    except Exception as hbe:
+                        print(f"[WARN] Desk IR heartbeat failed: {hbe}")
 
                 # 云盘投研库与 Webcast 队列放入后台线程异步巡检，彻底解除对新闻/IR 轮询的阻塞
                 if os.environ.get("SYNC_DRIVE_VAULT", "0") == "1" and (now_t - last_vault_check >= 90) and time.time() < end_time - 60:

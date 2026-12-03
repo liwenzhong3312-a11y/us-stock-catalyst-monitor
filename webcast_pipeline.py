@@ -811,7 +811,7 @@ def finalize_transcript_to_vault_and_desk(
     ticker = stock["ticker"]
     role_label = "公司内部官方口径 (Deck/Transcript)"
 
-    vault_tree = vault_sync.ensure_vault_folders(access_token, [stock], api_keys=api_keys)
+    vault_tree = vault_sync.ensure_vault_folders(access_token, [stock], api_keys=api_keys, auto_discover_new=False)
     folder_id = vault_tree["stocks"][ticker]["internal"]["id"]
 
     # 1. 生成并上传英文逐字稿 PDF

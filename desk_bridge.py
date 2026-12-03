@@ -309,6 +309,19 @@ def _norm(s):
     return re.sub(r"[^a-z0-9\u4e00-\u9fa5]+", "", str(s or "").lower())
 
 
+def _parse_json_safe(raw):
+    """兼容 Gemini 返回的带 ```json ... ``` 包裹或前后附带说明文本的 JSON。"""
+    txt = str(raw or "").strip()
+    txt = re.sub(r"^```(?:json)?\s*|\s*```$", "", txt)
+    try:
+        return json.loads(txt)
+    except Exception:
+        m = re.search(r"\{.*\}", txt, re.S)
+        if m:
+            return json.loads(m.group(0))
+        raise
+
+
 def _is_dup_item(existing_list, url, title, title_keys=("title",)):
     n_url = str(url or "").strip()
     n_tit = _norm(title)
@@ -557,18 +570,6 @@ def _sanitize_insight_fields(f, cat_fallback="", default_date="", default_src=""
         out["src"] = default_src
     if default_date and not out.get("date"):
         out["date"] = default_date
-    if out.get("atUtc") and not re.match(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2})?Z$", str(out["atUtc"]).strip()):
-        out.pop("atUtc", None)
-    if "timePlan" in out:
-        valid_tp = []
-        for ln in (out["timePlan"] if isinstance(out["timePlan"], list) else []):
-            parts = [p.strip() for p in re.split(r"[|｜]", str(ln or ""))]
-            if len(parts) >= 2 and re.match(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2})?Z$", parts[1]):
-                valid_tp.append(" | ".join(parts[:3]))
-        if valid_tp:
-            out["timePlan"] = valid_tp
-        else:
-            out.pop("timePlan", None)
     return out
 
 
@@ -593,18 +594,6 @@ def _sanitize_catalyst_fields(f, default_date=""):
         out["impact"] = "高"
     if default_date and not out.get("date"):
         out["date"] = default_date
-    if out.get("atUtc") and not re.match(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2})?Z$", str(out["atUtc"]).strip()):
-        out.pop("atUtc", None)
-    if "timePlan" in out:
-        valid_tp = []
-        for ln in (out["timePlan"] if isinstance(out["timePlan"], list) else []):
-            parts = [p.strip() for p in re.split(r"[|｜]", str(ln or ""))]
-            if len(parts) >= 2 and re.match(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2})?Z$", parts[1]):
-                valid_tp.append(" | ".join(parts[:3]))
-        if valid_tp:
-            out["timePlan"] = valid_tp
-        else:
-            out.pop("timePlan", None)
     return out
 
 
@@ -872,7 +861,7 @@ def _auto_link_catalyst_from_official_event(tk, t_doc, ev, facts, call_gemini_fn
         raw, _ = call_gemini_fn(api_key, prompt, expect_json=True)
         if not raw:
             return False, []
-        parsed = json.loads(raw)
+        parsed = _parse_json_safe(raw)
         for u in (parsed.get("updates") or []):
             idx = u.get("index")
             if not isinstance(idx, int) or idx < 0 or idx >= len(cats):
@@ -960,7 +949,7 @@ def _create_event_proposal(tk, t_doc, ev, facts, deep_text, call_gemini_fn, api_
         try:
             raw, _ = call_gemini_fn(api_key, prompt, expect_json=True)
             if raw:
-                parsed = json.loads(raw)
+                parsed = _parse_json_safe(raw)
                 ai_items = normalize_proposal_items(
                     parsed.get("items") or [],
                     default_date=ev_date,
@@ -968,8 +957,8 @@ def _create_event_proposal(tk, t_doc, ev, facts, deep_text, call_gemini_fn, api_
                     default_url=url,
                 )
                 items.extend(ai_items)
-        except Exception:
-            pass
+        except Exception as pe:
+            print(f"[WARN] Event proposal AI parse failed for {tk}: {pe}")
     if not items:
         return
     try:
@@ -984,8 +973,8 @@ def _create_event_proposal(tk, t_doc, ev, facts, deep_text, call_gemini_fn, api_
             "items": items[:10],
         }
         patch_doc("proposals", prop_id, prop_doc, timeout=timeout)
-    except Exception:
-        pass
+    except Exception as we:
+        print(f"[WARN] Event proposal Firestore write failed for {tk}: {we}")
 
 
 def sync_vault_doc_to_desk(
@@ -1061,7 +1050,7 @@ def sync_vault_doc_to_desk(
         raw, _ = call_gemini_fn(api_keys, prompt, expect_json=True, deep_thinking=True)
         if not raw:
             return True
-        parsed = json.loads(raw)
+        parsed = _parse_json_safe(raw)
         items = normalize_proposal_items(
             parsed.get("items") or [],
             default_date=bj_today,
@@ -1081,8 +1070,8 @@ def sync_vault_doc_to_desk(
             "items": items[:12],
         }
         patch_doc("proposals", prop_id, prop_doc, timeout=timeout)
-    except Exception:
-        pass
+    except Exception as ve:
+        print(f"[WARN] Vault proposal sync failed for {tk} ({fname}): {ve}")
     return True
 
 

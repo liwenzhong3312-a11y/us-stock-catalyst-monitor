@@ -32,18 +32,18 @@ SPREADSHEET_ID = os.environ.get(
 )
 
 VAULT_MODELS = [
-    "gemini-3.5-flash",
-    "gemini-3.6-flash",
+    "gemini-3-flash-preview",
+    "gemini-3.1-flash-lite",
     "gemini-3.5-flash-lite",
     "gemini-flash-lite-latest",
-    "gemini-flash-latest",
-    "gemini-3-flash-preview",
+    "gemini-3.5-flash",
     "gemini-pro-latest",
 ]
 
 _KEY_INDEX = 0
 _MODEL_COOLDOWN_UNTIL = {}
 _FAILED_FILE_IDS_THIS_PROCESS = set()
+_VAULT_STATIC_CACHE = {"root": None, "sync_folder": None}
 
 
 def parse_api_keys(raw_key_str):
@@ -64,7 +64,9 @@ def http_json(url, method="GET", headers=None, payload=None, timeout=60):
     if payload is not None:
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         req_headers.setdefault("Content-Type", "application/json; charset=utf-8")
-    for attempt in range(3):
+    is_google_ws = ("googleapis.com/drive" in url) or ("sheets.googleapis.com" in url)
+    max_attempts = 4 if is_google_ws else 3
+    for attempt in range(max_attempts):
         try:
             req = urllib.request.Request(url, data=data, headers=req_headers, method=method)
             with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -72,10 +74,29 @@ def http_json(url, method="GET", headers=None, payload=None, timeout=60):
                 if not raw:
                     return {}
                 return json.loads(raw.decode("utf-8", errors="replace"))
-        except urllib.error.HTTPError:
+        except urllib.error.HTTPError as e:
+            if is_google_ws and attempt < max_attempts - 1:
+                if e.code in (429, 500, 502, 503, 504):
+                    time.sleep(2 * (2 ** attempt))
+                    continue
+                if e.code == 403:
+                    err_bytes = b""
+                    try:
+                        err_bytes = e.read()
+                    except Exception:
+                        pass
+                    err_txt = err_bytes.decode("utf-8", errors="replace")
+                    if any(k in err_txt for k in ("rateLimitExceeded", "userRateLimitExceeded", "Quota exceeded")):
+                        wait_s = 2 * (2 ** attempt)
+                        print(f"[WARN] Google API 403 rate limit hit, backing off {wait_s}s (attempt {attempt + 1}/{max_attempts})...")
+                        time.sleep(wait_s)
+                        continue
+                    raise urllib.error.HTTPError(
+                        e.url, e.code, e.msg, e.hdrs, io.BytesIO(err_bytes)
+                    ) from e
             raise
         except Exception:
-            if attempt == 2:
+            if attempt == max_attempts - 1:
                 raise
             time.sleep(1.5 * (attempt + 1))
 
@@ -127,18 +148,85 @@ def is_translated_or_temp_file(fname):
 VAULT_ROOT_FOLDER_ID = "182XirR1PicM8j0m1cvVAAWDNl0U_2HAg"
 
 
-def _resolve_stock_subfolders(access_token, stock_folder_id):
+def _drive_list_paginated(access_token, q, fields, order_by=None, page_size=500):
+    """分页拉取 Google Drive 查询结果"""
+    out = []
+    page_token = ""
+    while True:
+        params = {
+            "q": q,
+            "fields": f"nextPageToken,{fields}",
+            "pageSize": page_size,
+        }
+        if order_by:
+            params["orderBy"] = order_by
+        if page_token:
+            params["pageToken"] = page_token
+        url = "https://www.googleapis.com/drive/v3/files?" + urllib.parse.urlencode(params)
+        res = http_json(url, headers={"Authorization": f"Bearer {access_token}"})
+        out.extend(res.get("files", []))
+        page_token = res.get("nextPageToken") or ""
+        if not page_token:
+            break
+    return out
+
+
+def _batch_list_subfolders(access_token, parent_ids):
+    """批量查询多个父目录下的子文件夹（每批最多 15 个父目录），返回 {parent_id: [folder_dict, ...]}"""
+    grouped = {pid: [] for pid in parent_ids if pid}
+    clean_ids = list(grouped.keys())
+    for i in range(0, len(clean_ids), 15):
+        chunk = clean_ids[i : i + 15]
+        or_clause = " or ".join(f"'{pid}' in parents" for pid in chunk)
+        q = f"mimeType='application/vnd.google-apps.folder' and ({or_clause}) and trashed=false"
+        files = _drive_list_paginated(
+            access_token, q, "files(id,name,webViewLink,parents)", page_size=500
+        )
+        for f in files:
+            for pid in f.get("parents") or []:
+                if pid in grouped:
+                    grouped[pid].append(f)
+    return grouped
+
+
+def _batch_list_folder_files(access_token, folder_ids):
+    """批量查询多个文件夹内的非文件夹文件（每批最多 15 个目录），返回 {folder_id: [file_dict, ...]}"""
+    grouped = {fid: [] for fid in folder_ids if fid}
+    clean_ids = list(grouped.keys())
+    for i in range(0, len(clean_ids), 15):
+        chunk = clean_ids[i : i + 15]
+        or_clause = " or ".join(f"'{fid}' in parents" for fid in chunk)
+        q = f"({or_clause}) and mimeType != 'application/vnd.google-apps.folder' and trashed=false"
+        files = _drive_list_paginated(
+            access_token,
+            q,
+            "files(id,name,mimeType,createdTime,modifiedTime,size,webViewLink,parents)",
+            page_size=500,
+        )
+        for f in files:
+            for pid in f.get("parents") or []:
+                if pid in grouped:
+                    grouped[pid].append(f)
+    for fid in grouped:
+        grouped[fid].sort(key=lambda x: str(x.get("modifiedTime") or ""), reverse=True)
+    return grouped
+
+
+def _resolve_stock_subfolders(access_token, stock_folder_id, prefetched_subs=None):
     """智能识别标的子目录（兼容用户自定义的 '公司内部官方口径' / '外部投行与独立研报' 或带 '01_'/'02_' 前缀的目录名）"""
-    q_sub = (
-        f"mimeType='application/vnd.google-apps.folder' and "
-        f"'{stock_folder_id}' in parents and trashed=false"
-    )
-    url_sub = "https://www.googleapis.com/drive/v3/files?" + urllib.parse.urlencode(
-        {"q": q_sub, "fields": "files(id,name,webViewLink)", "pageSize": 50}
-    )
-    subs = http_json(
-        url_sub, headers={"Authorization": f"Bearer {access_token}"}
-    ).get("files", [])
+    if prefetched_subs is not None:
+        subs = prefetched_subs
+    else:
+        q_sub = (
+            f"mimeType='application/vnd.google-apps.folder' and "
+            f"'{stock_folder_id}' in parents and trashed=false"
+        )
+        url_sub = "https://www.googleapis.com/drive/v3/files?" + urllib.parse.urlencode(
+            {"q": q_sub, "fields": "files(id,name,webViewLink)", "pageSize": 50}
+        )
+        subs = http_json(
+            url_sub, headers={"Authorization": f"Bearer {access_token}"}
+        ).get("files", [])
 
     f_internal = None
     f_external = None
@@ -245,26 +333,32 @@ def _auto_enrich_new_stock_metadata(api_keys, ticker, fallback_label, access_tok
     return default_meta
 
 
-def ensure_vault_folders(access_token, portfolio, api_keys=None):
+def ensure_vault_folders(access_token, portfolio, api_keys=None, auto_discover_new=True):
     """确保 Google Drive 投研库及所有持仓标的子目录完整存在（同时支持识别用户在云盘手动新建的标的文件夹并双向同步至 Portfolio 表）"""
-    root = None
-    try:
-        r_meta = http_json(
-            f"https://www.googleapis.com/drive/v3/files/{VAULT_ROOT_FOLDER_ID}?fields=id,name,webViewLink,trashed",
-            headers={"Authorization": f"Bearer {access_token}"},
-        )
-        if r_meta and not r_meta.get("trashed"):
-            root = r_meta
-    except Exception:
-        pass
+    root = _VAULT_STATIC_CACHE.get("root")
     if not root:
-        root = drive_find_or_create_folder(
-            access_token, "生物医药资料库 (Biotech Research Vault)"
-        )
+        try:
+            r_meta = http_json(
+                f"https://www.googleapis.com/drive/v3/files/{VAULT_ROOT_FOLDER_ID}?fields=id,name,webViewLink,trashed",
+                headers={"Authorization": f"Bearer {access_token}"},
+            )
+            if r_meta and not r_meta.get("trashed"):
+                root = r_meta
+        except Exception:
+            pass
+        if not root:
+            root = drive_find_or_create_folder(
+                access_token, "生物医药资料库 (Biotech Research Vault)"
+            )
+        _VAULT_STATIC_CACHE["root"] = root
 
-    sync_folder = drive_find_or_create_folder(
-        access_token, "00_网站与催化剂底稿同步 (Claude_Artifact_Sync)", root["id"]
-    )
+    sync_folder = _VAULT_STATIC_CACHE.get("sync_folder")
+    if not sync_folder:
+        sync_folder = drive_find_or_create_folder(
+            access_token, "00_网站与催化剂底稿同步 (Claude_Artifact_Sync)", root["id"]
+        )
+        _VAULT_STATIC_CACHE["sync_folder"] = sync_folder
+
     stocks_map = {}
 
     # 先拉取根目录下现有的全部子文件夹，避免重复查询并支持自动发现用户手动新建的标的文件夹
@@ -272,13 +366,11 @@ def ensure_vault_folders(access_token, portfolio, api_keys=None):
         f"mimeType='application/vnd.google-apps.folder' and "
         f"'{root['id']}' in parents and trashed=false"
     )
-    url_all = "https://www.googleapis.com/drive/v3/files?" + urllib.parse.urlencode(
-        {"q": q_all, "fields": "files(id,name,webViewLink)", "pageSize": 200}
+    existing_root_folders = _drive_list_paginated(
+        access_token, q_all, "files(id,name,webViewLink)", page_size=200
     )
-    existing_root_folders = http_json(
-        url_all, headers={"Authorization": f"Bearer {access_token}"}
-    ).get("files", [])
 
+    matched_stock_folders = {}
     for stock in portfolio:
         ticker = stock["ticker"].strip().upper()
         clean_comp = re.sub(r"[^A-Za-z0-9]+", "", stock["company_clean"].split()[0])
@@ -299,8 +391,17 @@ def ensure_vault_folders(access_token, portfolio, api_keys=None):
             if matched_folder
             else drive_find_or_create_folder(access_token, folder_name, root["id"])
         )
+        matched_stock_folders[ticker] = (stock, sf)
 
-        f_internal, f_external = _resolve_stock_subfolders(access_token, sf["id"])
+    # 仅需 1 次批量 API 请求即可获取全部标的的子目录，替代原先 11 次串行查询
+    subfolders_by_parent = _batch_list_subfolders(
+        access_token, [sf["id"] for _, sf in matched_stock_folders.values()]
+    )
+
+    for ticker, (stock, sf) in matched_stock_folders.items():
+        f_internal, f_external = _resolve_stock_subfolders(
+            access_token, sf["id"], prefetched_subs=subfolders_by_parent.get(sf["id"], [])
+        )
         stocks_map[ticker] = {
             "stock": stock,
             "folder": sf,
@@ -309,62 +410,88 @@ def ensure_vault_folders(access_token, portfolio, api_keys=None):
         }
 
     # 自动发现用户在 Google Drive 根目录下手动新建的标的文件夹（如 PBLS 等），自动补齐子目录并双向同步至 Portfolio 表
-    for ef in existing_root_folders:
-        ef_name = ef.get("name", "").strip()
-        if ef_name.startswith("00_") or ef_name.startswith("."):
-            continue
-        m_tk = re.match(r"^([A-Za-z]{2,6})(?:[_\-\s]+(.*))?$", ef_name)
-        if not m_tk:
-            continue
-        tk_up = m_tk.group(1).upper()
-        if tk_up in stocks_map:
-            continue
-        comp_label = (m_tk.group(2) or tk_up).strip()
-        f_internal, f_external = _resolve_stock_subfolders(access_token, ef["id"])
-        enriched = _auto_enrich_new_stock_metadata(
-            api_keys, tk_up, comp_label, access_token=access_token, folder_ids=[ef["id"], f_internal["id"], f_external["id"]]
-        )
-        comp_full = enriched["company"]
-        exch = enriched["exchange"]
-        kw_str = enriched["keywords"]
-        ir_url = enriched["ir_url"]
-        kw_list = [k.strip() for k in re.split(r"[,，]", kw_str) if k.strip()] or [tk_up, comp_full]
-        new_stock_obj = {
-            "ticker": tk_up,
-            "company": comp_full,
-            "company_clean": comp_full.split(",")[0].strip(),
-            "exchange": exch,
-            "keywords": list(dict.fromkeys([comp_full.split(",")[0].strip()] + kw_list)),
-            "avg_cost": "未设置",
-            "pos_note": "核心跟踪 (云盘自动同步)",
-            "ir_url": ir_url,
-        }
-        stocks_map[tk_up] = {
-            "stock": new_stock_obj,
-            "folder": ef,
-            "internal": f_internal,
-            "external": f_external,
-        }
-        portfolio.append(new_stock_obj)
-        # 自动将该新标的及补齐的公司名、管线关键词、IR链接追加到 Google Sheet Portfolio 表，实现双向全自动同步
-        try:
-            append_url = (
-                f"https://sheets.googleapis.com/v4/spreadsheets/{SPREADSHEET_ID}"
-                f"/values/{urllib.parse.quote('Portfolio!A:H')}:append?valueInputOption=USER_ENTERED"
+    if auto_discover_new:
+        new_candidates = []
+        for ef in existing_root_folders:
+            ef_name = ef.get("name", "").strip()
+            if ef_name.startswith("00_") or ef_name.startswith("."):
+                continue
+            m_tk = re.match(r"^([A-Za-z]{2,6})(?:[_\-\s]+(.*))?$", ef_name)
+            if not m_tk:
+                continue
+            tk_up = m_tk.group(1).upper()
+            if tk_up in stocks_map:
+                continue
+            new_candidates.append((ef, ef_name, tk_up, (m_tk.group(2) or tk_up).strip()))
+
+        if new_candidates:
+            new_subs_map = _batch_list_subfolders(
+                access_token, [ef["id"] for ef, _, _, _ in new_candidates]
             )
-            http_json(
-                append_url,
-                method="POST",
-                headers={"Authorization": f"Bearer {access_token}"},
-                payload={
-                    "values": [
-                        [tk_up, comp_full, exch, kw_str, "", "核心跟踪 (云盘自动同步)", "YES", ir_url]
-                    ]
-                },
-            )
-            print(f"[INFO] Auto-registered & enriched new Drive stock folder '{ef_name}' ({tk_up} -> {comp_full}) into Portfolio sheet.")
-        except Exception as e:
-            print(f"[WARN] Auto-registering {tk_up} to Portfolio failed: {e}")
+            existing_sheet_tickers = set()
+            try:
+                chk_url = (
+                    f"https://sheets.googleapis.com/v4/spreadsheets/{SPREADSHEET_ID}"
+                    f"/values/{urllib.parse.quote('Portfolio!A2:A200')}"
+                )
+                chk_rows = http_json(chk_url, headers={"Authorization": f"Bearer {access_token}"}).get("values", [])
+                for row in chk_rows:
+                    if row and str(row[0]).strip():
+                        existing_sheet_tickers.add(str(row[0]).strip().upper())
+            except Exception:
+                pass
+
+            for ef, ef_name, tk_up, comp_label in new_candidates:
+                f_internal, f_external = _resolve_stock_subfolders(
+                    access_token, ef["id"], prefetched_subs=new_subs_map.get(ef["id"], [])
+                )
+                enriched = _auto_enrich_new_stock_metadata(
+                    api_keys, tk_up, comp_label, access_token=access_token, folder_ids=[ef["id"], f_internal["id"], f_external["id"]]
+                )
+                comp_full = enriched["company"]
+                exch = enriched["exchange"]
+                kw_str = enriched["keywords"]
+                ir_url = enriched["ir_url"]
+                kw_list = [k.strip() for k in re.split(r"[,，]", kw_str) if k.strip()] or [tk_up, comp_full]
+                new_stock_obj = {
+                    "ticker": tk_up,
+                    "company": comp_full,
+                    "company_clean": comp_full.split(",")[0].strip(),
+                    "exchange": exch,
+                    "keywords": list(dict.fromkeys([comp_full.split(",")[0].strip()] + kw_list)),
+                    "avg_cost": "未设置",
+                    "pos_note": "核心跟踪 (云盘自动同步)",
+                    "ir_url": ir_url,
+                }
+                stocks_map[tk_up] = {
+                    "stock": new_stock_obj,
+                    "folder": ef,
+                    "internal": f_internal,
+                    "external": f_external,
+                }
+                portfolio.append(new_stock_obj)
+                if tk_up in existing_sheet_tickers:
+                    continue
+                # 自动将该新标的及补齐的公司名、管线关键词、IR链接追加到 Google Sheet Portfolio 表，实现双向全自动同步
+                try:
+                    append_url = (
+                        f"https://sheets.googleapis.com/v4/spreadsheets/{SPREADSHEET_ID}"
+                        f"/values/{urllib.parse.quote('Portfolio!A:H')}:append?valueInputOption=USER_ENTERED"
+                    )
+                    http_json(
+                        append_url,
+                        method="POST",
+                        headers={"Authorization": f"Bearer {access_token}"},
+                        payload={
+                            "values": [
+                                [tk_up, comp_full, exch, kw_str, "", "核心跟踪 (云盘自动同步)", "YES", ir_url]
+                            ]
+                        },
+                    )
+                    existing_sheet_tickers.add(tk_up)
+                    print(f"[INFO] Auto-registered & enriched new Drive stock folder '{ef_name}' ({tk_up} -> {comp_full}) into Portfolio sheet.")
+                except Exception as e:
+                    print(f"[WARN] Auto-registering {tk_up} to Portfolio failed: {e}")
 
     return {"root": root, "sync_folder": sync_folder, "stocks": stocks_map}
 
@@ -825,6 +952,9 @@ def call_gemini_with_rotation(
                         return text, model
             except urllib.error.HTTPError as e:
                 print(f"[WARN] Gemini key#{attempt+1} model {model} HTTP {e.code}: {e}")
+                if e.code == 404:
+                    _MODEL_COOLDOWN_UNTIL[model] = float("inf")
+                    break
                 if e.code in (429, 503):
                     rate_limit_hits += 1
                     time.sleep(0.3)
@@ -1432,7 +1562,10 @@ def translate_pdf_preserve_layout_side_by_side(
     summary_text, _ = call_gemini_with_rotation(
         api_keys, summary_prompt, expect_json=False, deep_thinking=False
     )
-    return dual_pdf_bytes, (summary_text or sample_cn[:350]), ""
+    full_cn_text = "\n".join(
+        trans_map.get(k, "") for k, _ in payload_blocks if trans_map.get(k)
+    )[:24000]
+    return dual_pdf_bytes, (summary_text or sample_cn[:350]), full_cn_text
 
 
 def upload_pdf_bytes_to_drive(
@@ -1662,9 +1795,16 @@ def sync_drive_vault(
     vault_tree = ensure_vault_folders(access_token, portfolio, api_keys=api_keys)
     processed_count = 0
 
+    # 一次性批量拉取全部 Vault 文件夹（00_ 同步目录 + 所有标的 3 个目录）的文件列表，将 ~34 次 API 请求压至 3 次
+    all_target_folder_ids = [vault_tree["sync_folder"]["id"]]
+    for s_folders in vault_tree["stocks"].values():
+        for role_key in ("internal", "external", "folder"):
+            all_target_folder_ids.append(s_folders[role_key]["id"])
+    files_by_folder = _batch_list_folder_files(access_token, all_target_folder_ids)
+
     # 1. 巡检 00_网站与催化剂底稿同步 (Claude_Artifact_Sync)
     sync_files = normalize_folder_filenames(
-        access_token, list_folder_files(access_token, vault_tree["sync_folder"]["id"])
+        access_token, files_by_folder.get(vault_tree["sync_folder"]["id"], [])
     )
     existing_sync_names = {f["name"] for f in sync_files}
     for fmeta in sync_files:
@@ -1675,7 +1815,7 @@ def sync_drive_vault(
         if is_translated_or_temp_file(fmeta["name"]):
             continue
         base_name = os.path.splitext(fmeta["name"])[0]
-        if f"{base_name}[译].pdf" in existing_sync_names:
+        if f"{base_name}[译].pdf" in existing_sync_names or f"{base_name} [译].pdf" in existing_sync_names:
             continue
         v_id = f"SYNC_{fmeta['id']}_{fmeta.get('modifiedTime', '')[:16]}"
         if v_id in processed_vault_ids:
@@ -1762,7 +1902,7 @@ def sync_drive_vault(
         ]:
             folder_id = s_folders[role_key]["id"]
             files = normalize_folder_filenames(
-                access_token, list_folder_files(access_token, folder_id)
+                access_token, files_by_folder.get(folder_id, [])
             )
             existing_names = {f["name"] for f in files}
             for fmeta in files:
@@ -1770,7 +1910,7 @@ def sync_drive_vault(
                 if is_translated_or_temp_file(fname):
                     continue
                 base_name = os.path.splitext(fname)[0]
-                if f"{base_name}[译].pdf" in existing_names:
+                if f"{base_name}[译].pdf" in existing_names or f"{base_name} [译].pdf" in existing_names:
                     continue
                 v_id = f"VAULT_{fmeta['id']}_{fmeta.get('modifiedTime', '')[:16]}"
                 if v_id in processed_vault_ids:
@@ -1808,7 +1948,7 @@ def sync_drive_vault(
             break
         fname = fmeta["name"]
         base_name = os.path.splitext(fname)[0]
-        if f"{base_name}[译].pdf" in existing_names or v_id in processed_vault_ids:
+        if f"{base_name}[译].pdf" in existing_names or f"{base_name} [译].pdf" in existing_names or v_id in processed_vault_ids:
             continue
         mime = fmeta.get("mimeType", "")
         print(f"[INFO] Translating & indexing new vault file for {ticker} ({role_label}): {fname} (size={_fsize})")

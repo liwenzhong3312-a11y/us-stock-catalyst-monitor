@@ -25,7 +25,8 @@ jobs:
           cache: 'pip'
 
       - name: Install lightweight dependencies
-        run: pip install --quiet pypdf pymupdf yt-dlp playwright imageio-ffmpeg
+        id: install
+        run: pip install --quiet -r requirements.txt
 
       - name: Run Real-Time SEC, Gmail IMAP, Media & Vault Sync
         timeout-minutes: 16
@@ -42,7 +43,7 @@ jobs:
         run: python monitor.py
 
       - name: Ensure Peak-Window Self-Relay Dispatch (Fail-Safe)
-        if: always()
+        if: always() && steps.install.outcome == 'success'
         env:
           GSHEETS_TOKEN_JSON: ${{ secrets.GSHEETS_TOKEN_JSON }}
           FIREBASE_OAUTH_JSON: ${{ secrets.FIREBASE_OAUTH_JSON }}

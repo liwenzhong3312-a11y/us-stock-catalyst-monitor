@@ -1,0 +1,5 @@
+pypdf
+pymupdf
+yt-dlp
+playwright
+imageio-ffmpeg
