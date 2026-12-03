@@ -1405,13 +1405,16 @@ def find_unsynced_vault_candidates(access_token, lookback_days=7, timeout=10):
         prop_id = "vault_" + tk.lower() + "_" + hashlib.sha1(f"{fname}_{pdf_link}".encode("utf-8")).hexdigest()[:12]
         if prop_id in all_props or prop_id in seen_prop_ids:
             continue
-        already_by_name = any(
-            pid.startswith("vault_")
-            and str(pdoc.get("sym") or "").upper() == tk
-            and fname in str(pdoc.get("note") or "")
+        pdf_fid = _extract_drive_file_id(pdf_link)
+        already_by_name_or_link = any(
+            str(pdoc.get("sym") or "").upper() == tk
+            and (
+                (pid.startswith("vault_") and fname in str(pdoc.get("note") or ""))
+                or (pdf_fid and pdf_fid in json.dumps(pdoc, ensure_ascii=False))
+            )
             for pid, pdoc in all_props.items()
         )
-        if already_by_name:
+        if already_by_name_or_link:
             continue
         seen_prop_ids.add(prop_id)
         candidates.append({
