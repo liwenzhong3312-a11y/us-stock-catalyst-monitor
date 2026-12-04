@@ -976,14 +976,22 @@ def call_gemini_with_rotation(
             gen_cfg = {"temperature": 0.15}
             if expect_json:
                 gen_cfg["responseMimeType"] = "application/json"
-            if deep_thinking and ("gemini-4-hydrogen" in model or "gemini-3-flash" in model or "gemini-3.5-flash" in model):
-                gen_cfg["thinkingConfig"] = {"thinkingBudget": 4096}
+            if deep_thinking:
+                if expect_json:
+                    gen_cfg["maxOutputTokens"] = 8192
+                if "gemini-4-hydrogen" in model or "gemini-3-flash" in model or "gemini-3.5-flash" in model:
+                    gen_cfg["thinkingConfig"] = {"thinkingBudget": 8192}
 
             payload = {
                 "contents": [{"parts": parts}],
                 "generationConfig": gen_cfg,
             }
-            req_timeout = 20 if model in ("gemini-4-hydrogen", "gemini-3.5-flash") else 90
+            if model == "gemini-4-hydrogen":
+                req_timeout = 28
+            elif model == "gemini-3.5-flash":
+                req_timeout = 20
+            else:
+                req_timeout = 90
             try:
                 resp = http_json(url, method="POST", payload=payload, timeout=req_timeout)
                 _KEY_INDEX = (_KEY_INDEX + attempt + 1) % len(keys)
@@ -1612,21 +1620,32 @@ def translate_pdf_preserve_layout_side_by_side(
         pass
     dual_pdf_bytes = dual_doc.tobytes(garbage=4, deflate=True, deflate_fonts=True)
 
-    # 提炼核心摘要供 Vault 表格与微信推送展示
+    # 提炼核心摘要供 Vault 表格与微信推送展示，并保留完整含数字的净化原文供研究台拆解
     sample_cn = "\n".join(
         trans_map.get(k, "") for k, _ in payload_blocks[:45] if trans_map.get(k)
     )[:12000]
+    full_cn_text = "\n".join(
+        trans_map.get(k, "") for k, _ in payload_blocks if trans_map.get(k)
+    )[:24000]
+    clean_source_text = ""
+    try:
+        import desk_bridge
+        clean_source_text = desk_bridge.extract_clean_pdf_text_for_desk(
+            src_doc, max_chars=34000
+        )
+    except Exception:
+        clean_source_text = ""
+
+    summary_input = (clean_source_text[:12000] if clean_source_text else sample_cn)
     summary_prompt = (
-        f"请根据以下 {stock['ticker']} ({stock['company']}) 的【{role_type}】（{file_name}）译文内容，"
-        f"用 250 字以内精炼概括其核心临床数据/里程碑节点与投行核心预期基准（严禁敏感交易荐股词汇）：\n\n{sample_cn}"
+        f"请根据以下 {stock['ticker']} ({stock['company']}) 的【{role_type}】（{file_name}）内容，"
+        f"用 280 字以内精炼概括核心增量变化、关键估值/财务数字（如目标价、峰值、PoS、现金）、临床数据/里程碑与预期基准"
+        f"（保留具体数字，严禁敏感交易荐股词汇与空洞套话）：\n\n{summary_input}"
     )
     summary_text, _ = call_gemini_with_rotation(
         api_keys, summary_prompt, expect_json=False, deep_thinking=False
     )
-    full_cn_text = "\n".join(
-        trans_map.get(k, "") for k, _ in payload_blocks if trans_map.get(k)
-    )[:24000]
-    return dual_pdf_bytes, (summary_text or sample_cn[:350]), full_cn_text
+    return dual_pdf_bytes, (summary_text or sample_cn[:350]), (clean_source_text or full_cn_text)
 
 
 def upload_pdf_bytes_to_drive(

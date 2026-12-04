@@ -865,52 +865,48 @@ def finalize_transcript_to_vault_and_desk(
     if job_doc and desk_bridge.is_enabled():
         has_ticker = desk_bridge.has_desk_ticker(ticker)
         desk_doc = desk_bridge.get_doc("tickers", ticker, timeout=8) or {} if has_ticker else {}
-        cat_titles = [c.get("title") for c in (desk_doc.get("catalysts") or []) if c.get("title")]
-        prompt = f"""请严格按照《生科标的研究台 genSpec》与【第 0 条严谨无损铁律】，从以下 {ticker} 会议逐字稿（含管理层演讲与分析师 Q&A）中抽取待审核提案 items。
-⚠️ 铁律：
-1. 每条 item 必须严格使用扁平结构：{{"action":"add","target":"expect.views|expect.insights|catalysts|warn|sources","reason":"一句话依据","fields":{{...}}}}。
-2. `expect.views` 的 `fields` 精确键名：`cat`（严格匹配现有催化剂：{json.dumps(cat_titles[:6], ensure_ascii=False)}，若为新管线或新催化事件请同时用 `catalysts` 提出新增并用相同事件名）、`side`（`"公司"`）、`src`（`"公司口径（{conf_title or base_name}）"`）、`date`（`"{event_date}"`）、`venue`（会议/炉边谈话形式）、`eff`（量化数据/门槛预期）、`frame`（管理层在抬高还是压低预期）、`args`（完整会议口径，保留所有样本量/剂量/时间点/数值）、`safety`（安全性口径）、`focus`（主持投行分析师提问焦点）、`full`（`"是"`）、`url`（`"{dual_pdf_link}"`）。
-3. `catalysts`（当会上披露了新的时间节点/里程碑或明确时间窗口细化时提取）：`title`, `short`（10字内）, `tier`（`"关键"`/`"观察"`）, `owner`（`"self"`）, `type`（`"临床数据"`/`"临床启动"`/`"监管"`/`"财报"`/`"学术会议"`/`"融资"`/`"合作"`）, `date`（YYYY-MM-DD）, `label`（如 `"2H 2027"`）, `confirmed`（`"yes"`/`"no"`）, `impact`（`"高"`/`"中"`）。
-4. `expect.insights` 的 `fields` 精确键名：`topic`（仅限 `"医生与患者"|"疗效门槛"|"竞争格局"|"安全与给药"|"商业化"|"管理层可信度"`）、`claim`（核心结论）、`evidence`（原文数据证据）、`sowhat`（以 `AI 判断：` 开头，点明预期差与交易含义）、`src`、`date`。
-5. `warn`（仅当管理层明确推迟时间表或弱化原有口径时提取）：`date`（`"{event_date}"`）, `type`（`"时间表推迟"`/`"口径变化"`）, `level`（`"高"`/`"中"`）, `title`, `before`, `after`, `detail`, `url`。
-6. 另附 1 条 `sources`（`fields` 仅含 `"title": "{conf_title or base_name}（双语对照逐字稿）"`, `"url": "{dual_pdf_link}"`）。
-7. 只返回 JSON 对象：{{"items":[...]}}。
-
-【会议逐字稿原文】：
-{transcript_text[:24000]}"""
         items = [{"action": "add", "target": "sources", "reason": "自动归档 Webcast 双语对照全文 PDF", "fields": {"title": f"{conf_title or base_name}（双语对照逐字稿）", "url": dual_pdf_link}}]
+        prop_summary = ""
         try:
-            raw_json, _ = vault_sync.call_gemini_with_rotation(api_keys, prompt, expect_json=True, deep_thinking=True)
-            if raw_json:
-                parsed = json.loads(raw_json)
-                cleaned = desk_bridge.normalize_proposal_items(
-                    parsed.get("items") or [],
-                    default_date=event_date,
-                    default_src=f"公司口径（{conf_title or base_name}）",
-                    default_url=dual_pdf_link,
-                )
-                if cleaned:
-                    items = cleaned[:20]
-        except Exception:
-            pass
+            extracted_items, prop_summary = desk_bridge.extract_desk_proposal_items(
+                tk=ticker,
+                t_doc=desk_doc,
+                role_label=role_label,
+                fname=f"{conf_title or base_name}（双语对照逐字稿）",
+                summary=summary,
+                source_text=transcript_text,
+                pdf_link=dual_pdf_link,
+                raw_link=raw_pdf_link,
+                api_keys=api_keys,
+                call_gemini_fn=vault_sync.call_gemini_with_rotation,
+                bj_today=event_date or bj_time[:10],
+                extra_note="这是公司会议/炉边谈话/电话会逐字稿，严格遵守 Rule 16：默认全部算公司口径，主持分析师提问写进 focus，不单独记投行行。",
+            )
+            if extracted_items:
+                items = extracted_items[:25]
+        except Exception as we:
+            print(f"[WARN] Webcast proposal extraction fallback to source card: {we}")
         if has_ticker:
             desk_bridge.complete_ticker_session(
                 ticker, conf_title or base_name, event_date, dual_pdf_link
             )
+            extra_payload = {
+                "items": items,
+                "source": f"Webcast 语音自动转译 · {conf_title or base_name}",
+                "ses": {
+                    "conf": conf_title or base_name,
+                    "date": event_date,
+                    "src": "Webcast 双语对照全文",
+                    "surl": dual_pdf_link,
+                },
+            }
+            if prop_summary:
+                extra_payload["summary"] = prop_summary[:600]
             _update_job_status(
                 job_doc,
                 "pending",
                 f"已完成语音转写与左英右中全文精译（{len(transcript_text)} 字符），已提取催化剂、官方口径与预期洞见，请核对写入。",
-                extra={
-                    "items": items,
-                    "source": f"Webcast 语音自动转译 · {conf_title or base_name}",
-                    "ses": {
-                        "conf": conf_title or base_name,
-                        "date": event_date,
-                        "src": "Webcast 双语对照全文",
-                        "surl": dual_pdf_link,
-                    },
-                },
+                extra=extra_payload,
             )
         else:
             desk_bridge.notify_competitor_webcast(

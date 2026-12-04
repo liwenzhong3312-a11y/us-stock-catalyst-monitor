@@ -575,6 +575,8 @@ def _sanitize_view_fields(f, cat_fallback="", default_date="", default_src="", d
         out.pop("tone", None)
     if out.get("chg") not in ("上调", "不变", "下调", "首次"):
         out.pop("chg", None)
+    if out.get("diffStatus") not in ("始终如一", "补充细化", "口径变化", "首次披露"):
+        out.pop("diffStatus", None)
     if default_src and not out.get("src"):
         out["src"] = default_src
     if default_date and not out.get("date"):
@@ -652,6 +654,35 @@ def _sanitize_bank_fields(f, default_date="", default_url=""):
         out["url"] = default_url
     if not out.get("basisSrc"):
         out["basisSrc"] = "研报全文"
+    # 防免责声明通用模板污染：若未给出具体美元目标价，且估值方法疑似抄自通用模板，则移除 method
+    if not out.get("ptNew") and out.get("method"):
+        m_str = str(out["method"])
+        if (
+            ("EV/EBITDA" in m_str and "P/E" in m_str)
+            or any(tag in m_str for tag in ("Life Science Tools", "Disclosures", "通用"))
+        ):
+            out.pop("method", None)
+    return out
+
+
+def _sanitize_finance_quarter_fields(f, default_url=""):
+    allowed = {"period", "end", "cash", "opcf", "rd", "sga", "netLoss", "revenue", "src", "url"}
+    out = {k: v for k, v in (f or {}).items() if k in allowed and v not in (None, "")}
+    period = str(out.get("period") or "").strip()
+    if not period:
+        return {}
+    out["period"] = period
+    if out.get("end") and not re.match(r"^\d{4}-\d{2}-\d{2}$", str(out["end"]).strip()):
+        out.pop("end", None)
+    for nk in ("cash", "opcf", "rd", "sga", "netLoss", "revenue"):
+        if nk in out:
+            n = _to_opt_number(out[nk])
+            if n is not None:
+                out[nk] = n
+            else:
+                out.pop(nk, None)
+    if default_url and not out.get("url"):
+        out["url"] = default_url
     return out
 
 
@@ -951,6 +982,10 @@ def normalize_proposal_items(raw_items, default_date="", default_src="", default
                 clean_f = _sanitize_market_fields(target, fields, default_src)
                 if clean_f:
                     out.append(_mk(target, reason or "市场与商业化信息", clean_f))
+            elif target == "finance.quarters":
+                clean_f = _sanitize_finance_quarter_fields(fields, default_url)
+                if clean_f:
+                    out.append(_mk(target, reason or "财报季度财务数据", clean_f))
             else:
                 out.append(_mk(target, reason, fields))
             continue
@@ -1214,6 +1249,364 @@ def _create_event_proposal(tk, t_doc, ev, facts, deep_text, call_gemini_fn, api_
         print(f"[WARN] Event proposal Firestore write failed for {tk}: {we}")
 
 
+_BRIEF_NOISE_KEYS = {
+    "url", "lastActUrl", "gcUrl", "atmUrl", "shelfUrl", "stageUrl", "runwayGuideUrl",
+}
+_DISCLOSURE_HEADING_RE = re.compile(
+    r"(?im)^[ \t]*(?:"
+    r"IMPORTANT\s+DISCLOSURES|ANALYST\s+CERTIFICATION|APPENDIX\s*:\s*IMPORTANT\s+DISCLOSURES|"
+    r"REGULATORY\s+DISCLOSURES|REQUIRED\s+DISCLOSURES|DISTRIBUTION\s+OF\s+RATINGS|"
+    r"CONFLICTS\s+OF\s+INTEREST|OTHER\s+DISCLOSURES|IMPORTANT\s+RESEARCH\s+DISCLOSURES"
+    r")\b"
+)
+_CONDITIONAL_VAL_RE = re.compile(r"(?im)^[ \t]*VALUATION\s+METHODOLOGY\s+AND\s+RISKS\b")
+_COMPLIANCE_TERMS_RE = re.compile(
+    r"(?i)\b(?:FINRA|SIPC|Rating\s+System|Distribution\s+of\s+Ratings|"
+    r"Analyst\s+Certification|Investment\s+Banking)\b"
+)
+
+
+def extract_clean_pdf_text_for_desk(src_doc_or_bytes, max_chars=34000):
+    """
+    无损按页提取并净化 PDF 正文：
+    - 第 1-2 页完整保留所有表格数字、目标价、PoS、EPS、现金与英文原句；
+    - 仅从第 3 页起识别末尾通用法律披露/免责页并截断或跳过。
+    """
+    pages_raw = []
+    if isinstance(src_doc_or_bytes, str):
+        text = src_doc_or_bytes.strip()
+        if not text:
+            return ""
+        return text[:max_chars]
+
+    if isinstance(src_doc_or_bytes, (bytes, bytearray)):
+        raw_bytes = bytes(src_doc_or_bytes)
+        if raw_bytes[:4] == b"%PDF":
+            import pymupdf
+            doc = pymupdf.open(stream=raw_bytes, filetype="pdf")
+            try:
+                for idx in range(min(len(doc), 60)):
+                    pg = doc[idx]
+                    try:
+                        txt = pg.get_text("text", sort=True)
+                    except TypeError:
+                        txt = pg.get_text("text")
+                    pages_raw.append((idx + 1, txt or ""))
+            finally:
+                doc.close()
+        else:
+            txt = raw_bytes.decode("utf-8", errors="replace").strip()
+            return txt[:max_chars]
+    elif hasattr(src_doc_or_bytes, "__len__") and hasattr(src_doc_or_bytes, "__getitem__"):
+        doc = src_doc_or_bytes
+        for idx in range(min(len(doc), 60)):
+            pg = doc[idx]
+            try:
+                txt = pg.get_text("text", sort=True)
+            except TypeError:
+                txt = pg.get_text("text")
+            pages_raw.append((idx + 1, txt or ""))
+    else:
+        return ""
+
+    out_parts = []
+    total_len = 0
+    for pno, txt in pages_raw:
+        page_txt = re.sub(r"\n{3,}", "\n\n", txt).strip()
+        if not page_txt:
+            continue
+
+        if pno >= 3:
+            match_pos = None
+            m1 = _DISCLOSURE_HEADING_RE.search(page_txt)
+            if m1:
+                match_pos = m1.start()
+            m2 = _CONDITIONAL_VAL_RE.search(page_txt)
+            if m2 and _COMPLIANCE_TERMS_RE.search(page_txt):
+                if match_pos is None or m2.start() < match_pos:
+                    match_pos = m2.start()
+
+            if match_pos is not None:
+                prefix = page_txt[:match_pos].strip()
+                if len(prefix) >= 200:
+                    page_txt = f"{prefix}\n[本页后半段为通用法律披露，已截去]"
+                else:
+                    comp_hits = len(set(x.lower() for x in _COMPLIANCE_TERMS_RE.findall(page_txt)))
+                    if comp_hits >= 2:
+                        block = f"\n[第{pno}页：跳过通用法律披露/免责声明页]\n"
+                        if total_len + len(block) > max_chars:
+                            break
+                        out_parts.append(block)
+                        total_len += len(block)
+                        continue
+
+        block = f"\n[第{pno}页]\n{page_txt}\n"
+        if total_len + len(block) > max_chars:
+            rem = max_chars - total_len
+            if rem > 120:
+                out_parts.append(block[:rem] + "\n...[正文超长已截断]")
+            break
+        out_parts.append(block)
+        total_len += len(block)
+
+    return "".join(out_parts).strip()
+
+
+def _clean_brief_val(val, max_len=550):
+    if isinstance(val, str):
+        s = val.strip()
+        return (s[:max_len] + "…") if len(s) > max_len else s
+    if isinstance(val, list):
+        return [_clean_brief_val(x, max_len=max_len) for x in val]
+    if isinstance(val, dict):
+        cleaned = {}
+        for k, v in val.items():
+            if k in _BRIEF_NOISE_KEYS or str(k).startswith("_"):
+                continue
+            if v in (None, "", []):
+                continue
+            cleaned[k] = _clean_brief_val(v, max_len=max_len)
+        return cleaned
+    return val
+
+
+def _pick_indexed_fields(seq, keys, limit=None, newest_first_by_date=False, max_len=240):
+    if not isinstance(seq, list):
+        return []
+    indexed = [(i, item) for i, item in enumerate(seq) if isinstance(item, dict)]
+    if newest_first_by_date:
+        indexed.sort(key=lambda pair: (str(pair[1].get("date") or pair[1].get("end") or ""), pair[0]), reverse=True)
+    if limit is not None:
+        indexed = indexed[:limit]
+    out = []
+    for i, item in indexed:
+        row = {"i": i}
+        for k in keys:
+            if item.get(k) not in (None, "", []):
+                row[k] = _clean_brief_val(item.get(k), max_len=max_len)
+        if len(row) > 1:
+            out.append(row)
+    return out
+
+
+def _build_desk_existing_brief(tk, t_doc, bj_today):
+    """对齐研究台 live_v.html impBrief(t)，向大模型注入分级压缩的完整既往底稿供查重与增量对比。"""
+    t_doc = t_doc or {}
+    exp = t_doc.get("expect") if isinstance(t_doc.get("expect"), dict) else {}
+    mkt = t_doc.get("market") if isinstance(t_doc.get("market"), dict) else {}
+    fin = t_doc.get("finance") if isinstance(t_doc.get("finance"), dict) else {}
+    plat = t_doc.get("platform") if isinstance(t_doc.get("platform"), dict) else {}
+    mna = t_doc.get("mna") if isinstance(t_doc.get("mna"), dict) else {}
+    pat = t_doc.get("patent") if isinstance(t_doc.get("patent"), dict) else {}
+
+    fin_obj_keys = (
+        "asOf", "cash", "burn", "rd", "sga", "netLoss", "revenue",
+        "runwayGuide", "runwayGuideDate", "runwayGuideSrc", "shelf", "atmSize", "atmLeft",
+    )
+    fin_summary = {
+        k: _clean_brief_val(fin.get(k), max_len=150)
+        for k in fin_obj_keys
+        if fin.get(k) not in (None, "", [])
+    }
+    plat_summary = {
+        k: _clean_brief_val(plat.get(k), max_len=120)
+        for k in ("tagline", "core", "trend", "alert")
+        if plat.get(k) not in (None, "", [])
+    }
+
+    raw_brief = {
+        "symbol": tk,
+        "name": _clean_brief_val(t_doc.get("name", ""), max_len=120),
+        "today": bj_today,
+        # 核心对比层（保真度优先）
+        "catalysts": _pick_indexed_fields(
+            t_doc.get("catalysts"),
+            ("title", "short", "date", "label", "status", "confirmed", "owner", "who", "timeNote"),
+            limit=16,
+            max_len=140,
+        ),
+        "expect.reads": _pick_indexed_fields(
+            exp.get("reads"),
+            ("cat", "short", "co", "sell", "meet", "beat", "miss", "note"),
+            limit=None,
+            max_len=300,
+        ),
+        "expect.views": _pick_indexed_fields(
+            exp.get("views"),
+            ("cat", "side", "src", "date", "venue", "eff", "frame", "args", "safety", "focus", "tone", "chg", "diffStatus", "diffNote", "full"),
+            limit=18,
+            newest_first_by_date=True,
+            max_len=240,
+        ),
+        "banks": _pick_indexed_fields(
+            t_doc.get("banks"),
+            ("date", "firm", "analyst", "action", "rating", "ptOld", "ptNew", "bullV", "bearV", "pos", "peak", "peakBasis", "method", "thesis", "assumptions", "basisSrc"),
+            limit=20,
+            newest_first_by_date=True,
+            max_len=280,
+        ),
+        "pipeline": _pick_indexed_fields(
+            t_doc.get("pipeline"),
+            ("asset", "target", "indication", "phase", "trial", "next", "status", "route", "pos"),
+            limit=None,
+            max_len=160,
+        ),
+        "finance": fin_summary,
+        "finance.quarters": _pick_indexed_fields(
+            fin.get("quarters"),
+            ("period", "end", "cash", "opcf", "rd", "sga", "netLoss", "revenue", "src"),
+            limit=4,
+            newest_first_by_date=True,
+            max_len=120,
+        ),
+        # 查重防重复层（精简摘要）
+        "expect.insights": _pick_indexed_fields(
+            exp.get("insights"),
+            ("topic", "claim", "evidence", "src", "date", "mod"),
+            limit=18,
+            max_len=120,
+        ),
+        "competitors": _pick_indexed_fields(
+            t_doc.get("competitors"),
+            ("asset", "company", "indication", "phase", "status", "readout"),
+            limit=12,
+            max_len=120,
+        ),
+        "compLog": _pick_indexed_fields(
+            t_doc.get("compLog"),
+            ("date", "asset", "etype", "change", "impact"),
+            limit=8,
+            newest_first_by_date=True,
+            max_len=120,
+        ),
+        "market.assumptions": _pick_indexed_fields(mkt.get("assumptions"), ("a", "seg", "ev", "indep", "status", "src"), limit=8, max_len=100),
+        "market.pains": _pick_indexed_fields(mkt.get("pains"), ("tx", "seg", "who", "point", "data", "src"), limit=8, max_len=100),
+        "market.studies": _pick_indexed_fields(mkt.get("studies"), ("name", "seg", "date", "sponsor", "sample", "findings", "src"), limit=8, max_len=100),
+        "market.voices": _pick_indexed_fields(mkt.get("voices"), ("who", "seg", "claim", "quote", "src"), limit=8, max_len=100),
+        "market.analogs": _pick_indexed_fields(mkt.get("analogs"), ("name", "claim", "fit", "misfit", "src"), limit=8, max_len=100),
+        "market.gtm": _pick_indexed_fields(mkt.get("gtm"), ("lever", "detail", "src"), limit=8, max_len=100),
+        "market.funnel": _pick_indexed_fields(mkt.get("funnel"), ("seg", "layer", "n", "note", "src"), limit=8, max_len=100),
+        "warn": _pick_indexed_fields(t_doc.get("warn"), ("date", "type", "level", "title", "before", "after"), limit=8, max_len=120),
+        "platform": plat_summary,
+        "mna.buyers": _pick_indexed_fields(mna.get("buyers"), ("name", "tier", "area", "gap", "loe", "src"), limit=6, max_len=100),
+        "mna.signals": _pick_indexed_fields(mna.get("signals"), ("date", "kind", "title", "detail", "src"), limit=6, max_len=100),
+        "patent.items": _pick_indexed_fields(pat.get("items"), ("no", "holder", "title", "kind", "side", "status", "expiry", "block"), limit=6, max_len=100),
+    }
+    return {k: v for k, v in raw_brief.items() if v not in (None, "", [], {})}
+
+
+def extract_desk_proposal_items(
+    tk,
+    t_doc,
+    role_label,
+    fname,
+    summary,
+    source_text,
+    pdf_link,
+    raw_link,
+    api_keys,
+    call_gemini_fn,
+    bj_today,
+    extra_note="",
+):
+    """
+    融合研究台 V2 20 条严谨无损铁律与增量对比（Delta-First）引擎，
+    从投研文献或会议逐字稿中提炼结构化待审核提案 (items, summary)。
+    """
+    existing_brief = _build_desk_existing_brief(tk, t_doc, bj_today)
+    cat_titles = [
+        r.get("cat")
+        for r in existing_brief.get("expect.reads") or []
+        if r.get("cat")
+    ]
+    if not cat_titles:
+        cat_titles = [
+            c.get("title")
+            for c in existing_brief.get("catalysts") or []
+            if c.get("title")
+        ]
+
+    is_internal = "内部" in str(role_label or "")
+    side_hint = "公司" if is_internal else "投行"
+    doc_url = pdf_link or raw_link or ""
+    excerpt = str(source_text or summary or "")[:34000]
+    note_block = f"【补充场景说明】：{extra_note}\n" if extra_note else ""
+
+    prompt = f"""你是《生科标的研究台 V2》的首席生物科技投研结构化引擎。请严格遵循研究台 V2 的 20 条严谨无损铁律与【Delta 增量对比优先原则】，把下面关于 {tk}（{existing_brief.get('name') or tk}）的文献拆解为可写入各模块的独立 `items` 数组。
+
+⚠️ 一、格式硬约束（违反会导致前端无法渲染）：
+1. **每条 item 只能对应 1 个模块**，`target` 必须是合法白名单之一，**严禁用 `|` 拼接多个模块，也严禁在 `fields` 里嵌套模块数组**。
+2. 与「现有研究台数据」中某条是**同一件事但本篇带来了更具体细节或数值修正**时，用 `"action": "update"` + `"index": i`（取自下方 `i` 字段），并在原文字内容后**完整保留原内容再追加新内容并标出处（不删减原文字、不用低层级来源覆盖 SEC 原文已核定字段）**；纯新增事实用 `"action": "add"`。
+
+⚠️ 二、Delta 增量对比与 20 条严谨铁律（逐条落实）：
+1. **增量对比优先（Delta-First，绝对禁止复读旧闻充数）**：
+   - 先逐条比对下方【现有研究台数据】（特别是 `banks` 和 `expect.views` 中同一机构之前的旧报告！）。
+   - 如果旧报告已录过某些基准数字（如旧峰值销售、旧半衰期、旧 13w/26w 预期），**严禁把旧数字当作新发现再建一遍**；必须明确对比并写出本篇**到底新增、修改或推翻了什么**！
+2. **卖方研报 5 大必抓高信号支柱**（凡原文出现则必须无损拆透）：
+   - **支柱 ① `banks`（投行评级与估值全拆解）**：
+     - 字段：`date` (`YYYY-MM-DD`), `firm`（简短标准机构名，与既往 `banks` 一致，如 `TD Cowen` / `BTIG`）, `action`（仅限 `催化剂观察/首次覆盖/上调评级/下调评级/重申/上调目标价/下调目标价/停止覆盖`）, `rating`, `ptOld`（纯数字）, `ptNew`（纯数字，**若原文写 Price Target: NA 或无目标价则必须省略，绝不编造**）, `bullV`（纯数字）, `bearV`（纯数字）, `analyst`, `pos`（各适应症成功概率）, `peak`（峰值销售总额与分拆）, `peakBasis`（年份、是否风险调整、渗透率/定价等口径）, `method`（如 `rNPV / SOTP`；**严禁抄写文末 `VALUATION METHODOLOGY AND RISKS / IMPORTANT DISCLOSURES` 的通用免责模板！如无标的专属估值说明则省略 `method`**）, `thesis`（优先写本次增量核心变化，禁止公关套话）, `assumptions`（必须完整列出**牛/基/熊三档估值各自对应的分适应症峰值销售与 PoS 拆解**，以及 Q3 R&D/SG&A/现金/跑道与 FY26-28 EPS 模型修正）, `basisSrc`（`"研报全文 YYYY-MM-DD"`）, `url` (`"{doc_url}"`)。
+   - **支柱 ② `expect.views`（预期来源，一家一次一行）与 `expect.reads`（仅补明确数字门槛）**：
+     - `cat` 必须严格选用现有 `expect.reads` 或关键读出催化剂名之一：`{json.dumps(cat_titles[:10], ensure_ascii=False)}`；对不上具体读出的独立洞见改写 `expect.insights`。
+     - `side` 填 `"{side_hint}"`；`src` 投行填简短机构名（与 `banks.firm` 一致），公司填场合名。
+     - `eff`：**禁止草率填「未说明」**！凡原文给出多点读出核对清单（如受试者暴露量/PRLR 受体占有率 >90%/方向性分离/毛干粗细与毛囊生物学）、评价指标清单（如 `TAHC, TAHW, TAHD, PRO and repigmentation`）或具体门槛，**必须逐条无损写入 `eff` 并用括号附 1 句核心英文原话**；仅对原文确未交代的统计细节标注「未写明是否扣除安慰剂」等。
+     - `frame`：写明对方如何定调（如压低 13 周绝对发量预期、强调暴露量→RO→早期信号因果链，附简短英文原话）。
+     - `args` / `safety` / `focus`：写清支撑论点、剂量/安全性期望与焦点问题。
+     - **必填演进字段**：`tone`（`极度乐观/乐观/中性/谨慎/悲观`）、`chg`（`上调/不变/下调/首次`）、`toneWhy`（措辞或动作依据）、`diffStatus`（`始终如一/补充细化/口径变化/首次披露`）、`diffNote`（逐项对比同机构过往视图：哪些维持不变、哪些是本篇新披露或修改）、`full`（`"是"`）、`url` (`"{doc_url}"`)。
+     - 仅当原文给出了明确量化门槛且现有 `expect.reads` 缺失时，用 `action:"update"` + `index` 在保留原文字的前提下补充 `sell`（或 `co`）并标出处。
+   - **支柱 ③ 新队列、试验设计与时间表变动（`pipeline` / `catalysts` / `warn`）**：
+     - **男女队列及不同适应症严禁混写**，每条标明人群（男性 / 女性 / 适应症）。新开始入组的队列（如女性 PHL 开放标签队列与剂量 `300mg / 1200mg`、预期数据时间窗）必须精准提取！
+     - **先比对 `catalysts`**：已有催化剂绝不重复新建；仅披露了全新未收录里程碑时才 `add`。
+     - **凡时间表推迟、入组变慢或与公司/机构既往口径矛盾**，必须写 `warn`（填 `before` / `after` / `detail`）。
+   - **支柱 ④ 财务跑道与季度修正（`finance.quarters` / `banks.assumptions`）**：
+     - 严禁用研报覆盖 SEC 10-Q/10-K 已核定的 `finance` 主表字段；卖方模型 EPS/OpEx 调整写进 `banks.assumptions`。仅当文献完整披露了 `finance.quarters` 尚未收录的最新季度实际财报数字时，才新建 `finance.quarters`（`period`, `end`, `cash`, `opcf`, `rd`, `sga`, `netLoss`, `revenue`, `src`, `url`）。
+   - **支柱 ⑤ 竞品对比、机制验证与商业化洞见（`compLog` / `competitors` / `market.*` / `expect.insights`）**：
+     - 竞品动态与机制证据写入 `compLog`（投行转述填 `etype:"第三方评论"`，如涉及具体适应症如内异症/脱发需写清数字与样本）或补充 `competitors`；
+     - 市场渗透/痛点/GTM/KOL 观点写入对应 `market.assumptions` / `market.pains` / `market.studies` / `market.voices` / `market.analogs` / `market.gtm` / `market.funnel`（标 `seg`: `"男性"|"女性"|"男女合计"` 与 `src`）；
+     - 脱离单次读出的重要洞见写 `expect.insights`（`topic` 仅限 `"医生与患者"|"疗效门槛"|"竞争格局"|"安全与给药"|"商业化"|"管理层可信度"`、`sowhat` 只写原文结论不编造、`mod` 仅限 `""|"comp"|"mkt"|"bv"|"ins"|"warn"|"thesis"|"bench"`，**禁止填人名**）。
+3. **大会/炉边谈话/电话会规则（Rule 16）**：默认全部算 `side:"公司"`，主持分析师提问写进 `focus` 不单独记观点；仅当主持人明确说出自己机构的独立判断/量化数字时，另记一行 `side:"投行"` 并在 `venue` 注明「大会主持口头表述，非研报」。
+4. **反套话与逐条页码溯源**：
+   - **严禁**输出无信息增量的套话（如「业绩平稳」「核心资产具备同类最佳潜力」「验证 AI 平台重要里程碑」）。
+   - 每条 `reason` **必须写明页码与段落依据**（如 `第 1 页摘要及财务模型调整段`、`第 3 页 13 周读出 4 项核对清单`）。
+   - 必产 1 条 `sources` 来源卡（`fields`: `{{"title": "{fname}", "url": "{doc_url}"}}`）。
+
+三、返回格式（只返回一个合法 JSON 对象）：
+{{
+  "summary": "2-3句概括本篇相对研究台现有底稿的真正增量变化与核心数字；末尾另起一段写【未写入页码与原因】及【现有已覆盖而未重复写入的旧事实】",
+  "items": [
+    {{"action": "add", "target": "banks", "reason": "第 1-2 页评级与三档估值/PoS 拆解", "fields": {{"date": "2026-11-12", "firm": "示例投行", "action": "重申", "rating": "Buy", "ptNew": 16, "bullV": 19, "bearV": 4, "pos": "...", "peak": "...", "assumptions": "..."}}}},
+    {{"action": "add", "target": "expect.views", "reason": "第 3 页 13 周读出核对清单与定调", "fields": {{"cat": "...", "side": "{side_hint}", "src": "...", "date": "2026-11-12", "eff": "...", "frame": "...", "args": "...", "chg": "...", "tone": "...", "toneWhy": "...", "diffStatus": "...", "diffNote": "..."}}}},
+    {{"action": "add", "target": "sources", "reason": "自动归档双语对照文献", "fields": {{"title": "{fname}", "url": "{doc_url}"}}}}
+  ]
+}}
+
+【{tk} 现有研究台数据（查重与增量对比基准）】：
+{json.dumps(existing_brief, ensure_ascii=False, separators=(",", ":"))}
+
+【文献名称】：{fname}
+【口径分类】：{role_label}
+{note_block}【核心摘要】：{summary}
+【逐页净化原文】：
+{excerpt}"""
+
+    try:
+        raw, _ = call_gemini_fn(api_keys, prompt, expect_json=True, deep_thinking=True)
+        if not raw:
+            return [], ""
+        parsed = _parse_json_safe(raw)
+        raw_items = parsed.get("items") or parsed.get("proposals") or []
+        items = normalize_proposal_items(
+            raw_items,
+            default_date=bj_today,
+            default_src=fname,
+            default_url=doc_url,
+        )
+        prop_summary = str(parsed.get("summary") or "").strip()
+        return items, prop_summary
+    except Exception as e:
+        print(f"[WARN] extract_desk_proposal_items failed for {tk} ({fname}): {e}")
+        return [], ""
+
+
 def sync_vault_doc_to_desk(
     ticker,
     role_label,
@@ -1266,80 +1659,20 @@ def sync_vault_doc_to_desk(
         print(f"[INFO] Deferring vault proposal extraction for {tk} ({fname}) to next self-heal pass.")
         return False
 
-    # 2. 构造标的现有 V2 数据摘要，注入 Prompt 供模型查重与对齐 cat
-    existing_brief = {
-        "catalysts": [
-            {"i": i, "title": c.get("title", ""), "date": c.get("date", ""), "label": c.get("label", ""), "status": c.get("status", "")}
-            for i, c in enumerate(t_doc.get("catalysts") or [])
-        ][:18],
-        "expect.reads": [
-            {"i": i, "cat": r.get("cat", ""), "short": r.get("short", ""), "co": str(r.get("co", ""))[:120], "sell": str(r.get("sell", ""))[:120]}
-            for i, r in enumerate(((t_doc.get("expect") or {}).get("reads")) or [])
-        ][:12],
-        "banks": [
-            {"i": i, "date": b.get("date", ""), "firm": b.get("firm", ""), "rating": b.get("rating", ""), "ptNew": b.get("ptNew")}
-            for i, b in enumerate(t_doc.get("banks") or [])
-        ][:8],
-        "competitors": [
-            {"i": i, "asset": c.get("asset", ""), "company": c.get("company", "")}
-            for i, c in enumerate(t_doc.get("competitors") or [])
-        ][:12],
-        "market.gtm": [
-            {"lever": g.get("lever", ""), "src": g.get("src", "")}
-            for g in (((t_doc.get("market") or {}).get("gtm")) or [])
-        ][:8],
-        "market.assumptions": [
-            {"a": str(a.get("a", ""))[:80], "seg": a.get("seg", "")}
-            for a in (((t_doc.get("market") or {}).get("assumptions")) or [])
-        ][:8],
-    }
-    cat_titles = [c["title"] for c in existing_brief["catalysts"] if c.get("title")]
-    is_internal = "内部" in str(role_label)
-    side_hint = "公司" if is_internal else "投行"
-    excerpt = str(bilingual_md or summary or "")[:18000]
-
-    prompt = f"""你是《生科标的研究台 V2》的投研资料结构化引擎。请根据研究台 V2 规则与【第 0 条严谨无损铁律】，把下面 {tk} 文献拆解为可写入各模块的独立 `items` 数组。
-
-⚠️ 严格规则（务必逐条遵守）：
-1. **每条 item 只能对应 1 个模块**，`target` 必须是以下单个字符串之一，**严禁用 `|` 拼接多个模块，也严禁在 `fields` 里嵌套模块数组**：
-   - `"banks"`：投行评级与估值（`date`, `firm`, `action` 仅限 催化剂观察/首次覆盖/上调评级/下调评级/重申/上调目标价/下调目标价/停止覆盖, `rating`, `ptOld` 纯数字, `ptNew` 纯数字, `bullV` 纯数字, `bearV` 纯数字, `analyst`, `pos`, `peak`, `peakBasis`, `method`, `thesis`, `assumptions`, `basisSrc`, `url`；⚠️ `ptOld/ptNew/bullV/bearV` 没写具体美元数字就省略，文字情景写进 `assumptions`）
-   - `"expect.views"`：预期来源（`cat` 必须严格选用现有读出名：{json.dumps(cat_titles[:8], ensure_ascii=False)}；`side` 填 `"{side_hint}"`；`src`；`date`；`venue`；`eff` 数字+口径；`frame` 定调；`args` 核心论点；`safety`；`focus`；`tone` 极度乐观/乐观/中性/谨慎/悲观；`full` 填 `"是"`；`url` 填 `"{pdf_link or raw_link}"`）
-   - `"expect.reads"`：仅当原文写明**明确数字门槛**且现有 `expect.reads` 的 `sell`/`co` 尚无该数字时，用 `action:"update"` + `index` 补充 `sell`（或 `co`）并标出处
-   - `"expect.insights"`：脱离单次读出的重要洞见（`topic` 仅限 `"医生与患者"|"疗效门槛"|"竞争格局"|"安全与给药"|"商业化"|"管理层可信度"`、`claim`、`evidence`、`sowhat` 只写原文结论、`src`、`date`、`mod` 只能填 `""` 或 `"comp"`/`"mkt"`/`"bv"`/`"ins"`/`"warn"`/`"bench"`，**禁止填人名**）
-   - `"market.gtm"` / `"market.assumptions"` / `"market.pains"` / `"market.studies"` / `"market.voices"` / `"market.analogs"`：当文献包含商业化路径（如 DTC）、关键商业假设、现有治疗痛点、调研证据、医生/KOL 观点或类比市场，且「现有数据」尚无记录时补充（均需标 `seg`："男性"|"女性"|"男女合计" 及 `src`）
-   - `"compLog"`：文献中提到的竞品最新数据或对比评价（`date`, `asset`, `etype` 投行研报转述填 `"第三方评论"`, `change`, `impact`）
-   - `"catalysts"`：**先比对下方「现有数据.catalysts」**，已有催化剂绝对不要重复新建！仅当文献披露了现有清单完全没有的全新催化剂时才新建（`title`, `short`, `tier`, `owner`, `type`, `date` 为 `YYYY-MM-DD`, `label`, `confirmed`）
-   - `"warn"`：仅当文献指出与公司既往口径矛盾、推迟或重大风险时记录（`date`, `type`, `level`, `title`, `before`, `after`, `detail`）
-   - `"sources"`：必产 1 条文献来源卡（`fields`: `{{"title": "{fname}", "url": "{pdf_link or raw_link}"}}`）
-2. 严谨无损：保留原文样本量(n=)、剂量组、评估周数、终点定义、对照组数值、统计 p 值、时间窗口；未提及的口径写「未说明」，严禁编造；不覆盖既有 SEC 财务正式数据。
-3. 只返回如下格式的 JSON 对象（注意每个模块各自一条元素）：
-{{
-  "items": [
-    {{"action": "add", "target": "banks", "reason": "提取投行评级与目标价", "fields": {{"date": "2026-11-12", "firm": "示例投行", "action": "重申", "rating": "Buy", "ptNew": 16}}}},
-    {{"action": "add", "target": "expect.views", "reason": "提取 13 周读出预期", "fields": {{"cat": "...", "side": "{side_hint}", "src": "...", "date": "2026-11-12", "eff": "...", "args": "..."}}}},
-    {{"action": "add", "target": "sources", "reason": "自动归档双语对照文献", "fields": {{"title": "{fname}", "url": "{pdf_link or raw_link}"}}}}
-  ]
-}}
-
-【{tk} 现有研究台数据（查重基准）】：
-{json.dumps(existing_brief, ensure_ascii=False)}
-
-【文献名称】：{fname}
-【口径分类】：{role_label}
-【核心摘要】：{summary}
-【正文节选】：
-{excerpt}"""
-
+    # 2. 按 V2 完整 20 条铁律与 Delta 增量引擎拆解待审核提案
     try:
-        raw, _ = call_gemini_fn(api_keys, prompt, expect_json=True, deep_thinking=True)
-        if not raw:
-            return False
-        parsed = _parse_json_safe(raw)
-        items = normalize_proposal_items(
-            parsed.get("items") or [],
-            default_date=bj_today,
-            default_src=fname,
-            default_url=pdf_link or raw_link or "",
+        items, prop_summary = extract_desk_proposal_items(
+            tk=tk,
+            t_doc=t_doc,
+            role_label=role_label,
+            fname=fname,
+            summary=summary,
+            source_text=bilingual_md,
+            pdf_link=pdf_link,
+            raw_link=raw_link,
+            api_keys=api_keys,
+            call_gemini_fn=call_gemini_fn,
+            bj_today=bj_today,
         )
         if not items:
             return False
@@ -1353,8 +1686,10 @@ def sync_vault_doc_to_desk(
             "source": f"Google Drive 投研库 · {role_label}",
             "note": f"自动解析自《{fname}》（附双语对照 PDF）",
             "createdAt": preserve_created_at or datetime.datetime.now(datetime.timezone.utc).isoformat(),
-            "items": items[:20],
+            "items": items[:25],
         }
+        if prop_summary:
+            prop_doc["summary"] = prop_summary[:600]
         patch_doc("proposals", prop_id, prop_doc, timeout=timeout)
         return True
     except Exception as ve:
@@ -1461,12 +1796,7 @@ def reconcile_unsynced_vault_docs_to_desk(
         if fid and download_bytes_fn:
             try:
                 raw_bytes = download_bytes_fn(access_token, {"id": fid, "mimeType": "application/pdf"})
-                if raw_bytes[:4] == b"%PDF":
-                    import pymupdf
-                    doc = pymupdf.open(stream=raw_bytes, filetype="pdf")
-                    full_txt = "\n".join(pg.get_text("text") for pg in doc)
-                else:
-                    full_txt = raw_bytes.decode("utf-8", errors="replace")
+                full_txt = extract_clean_pdf_text_for_desk(raw_bytes, max_chars=34000)
             except Exception as de:
                 print(f"[WARN] Self-heal download failed for {fname}, falling back to summary: {de}")
         if not full_txt or len(full_txt.strip()) < 80:
