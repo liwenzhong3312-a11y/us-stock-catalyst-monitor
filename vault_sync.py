@@ -1096,9 +1096,9 @@ def call_gemini_with_rotation(
                 gen_cfg["responseMimeType"] = "application/json"
             if deep_thinking:
                 if expect_json:
-                    gen_cfg["maxOutputTokens"] = 8192
+                    gen_cfg["maxOutputTokens"] = 24576
                 if "gemini-4-hydrogen" in model or "gemini-3-flash" in model or "gemini-3.5-flash" in model:
-                    gen_cfg["thinkingConfig"] = {"thinkingBudget": 8192}
+                    gen_cfg["thinkingConfig"] = {"thinkingBudget": 6144}
 
             payload = {
                 "contents": [{"parts": parts}],

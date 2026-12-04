@@ -1654,9 +1654,11 @@ def extract_desk_proposal_items(
 2. 与「现有研究台数据」中某条是**同一件事但本篇带来了更具体细节或数值修正**时，用 `"action": "update"` + `"index": i`（取自下方 `i` 字段），并在原文字内容后**完整保留原内容再追加新内容并标出处（不删减原文字、不用低层级来源覆盖 SEC 原文已核定字段）**；纯新增事实用 `"action": "add"`。
 
 ⚠️ 二、Delta 增量对比与 20 条严谨铁律（逐条落实）：
-1. **增量对比优先（Delta-First，绝对禁止复读旧闻充数）**：
-   - 先逐条比对下方【现有研究台数据】（特别是 `banks` 和 `expect.views` 中同一机构之前的旧报告！）。
-   - 如果旧报告已录过某些基准数字（如旧峰值销售、旧半衰期、旧 13w/26w 预期），**严禁把旧数字当作新发现再建一遍**；必须明确对比并写出本篇**到底新增、修改或推翻了什么**！
+1. **【预期管理第一铁律 · `expect.views` 绝对必产】与【静态模块查重边界】**：
+   - **预期管理（`expect.views`）与评级（`banks`）属于「按时间轴追踪演进的核心账本」**：无论是**公司口径**（财报会/大会/Deck/新闻稿）还是**投行研报**，只要文献谈及任何即将到来的临床/监管/商业化读出（无论门槛数字是新增、细化、口径变化，还是重申维持不变！），**必须为每一个被讨论到的读出各新建 1 条当次日期的 `expect.views` 记录（一家一次一行）**！
+   - 若同一篇文献同时讨论了 2 个读出（例如 13 周与 26 周，且均在 `expect.reads` 中），**两个读出必须各自产 1 条 `expect.views`**！
+   - **严禁以“该机构/公司旧日期已录过”为由省略 `expect.views`**：若维持原口径不变，照样新建当次日期行并在 `diffStatus` 填 `"始终如一"`（或 `"补充细化"`/`"口径变化"`）、`diffNote` 逐项对比旧日期写明维持什么与新增/细化了什么。
+   - **静态防重复边界**：只有 `catalysts`、`market.*`、`competitors`、已有 SEC 10-Q 的 `finance.quarters` 才严禁重复新建；`expect.views` 每次新研报/新会议必落新行！
 2. **卖方研报 5 大必抓高信号支柱**（凡笔记/原文出现则必须无损拆透）：
    - **支柱 ① `banks`（投行评级与估值全拆解）**：
      - 字段：`date` (`YYYY-MM-DD`), `firm`（简短标准机构名，与既往 `banks` 一致，如 `TD Cowen` / `BTIG`）, `action`（仅限 `催化剂观察/首次覆盖/上调评级/下调评级/重申/上调目标价/下调目标价/停止覆盖`）, `rating`, `ptOld`（纯数字）, `ptNew`（纯数字，**若原文写 Price Target: NA 或无目标价则必须省略，绝不编造**）, `bullV`（纯数字）, `bearV`（纯数字）, `analyst`, `pos`（各适应症成功概率）, `peak`（峰值销售总额与分拆）, `peakBasis`（年份、是否风险调整、三档情景分适应症峰值与 PoS 等口径）, `method`（如 `rNPV / SOTP`；**严禁抄写文末 `VALUATION METHODOLOGY AND RISKS / IMPORTANT DISCLOSURES` 的通用免责模板！无目标价或无专属方法时省略 `method`**）, `thesis`（优先写本次增量核心变化，禁止公关套话）, `assumptions`（必须完整列出**牛/基/熊三档估值各自对应的分适应症峰值销售与 PoS 拆解**，以及 Q3 R&D/SG&A/现金/跑道与 FY26-28 EPS 模型修正）, `basisSrc`（`"研报全文 YYYY-MM-DD"`）, `url` (`"{doc_url}"`)。
@@ -1724,6 +1726,7 @@ def extract_desk_proposal_items(
         return [], ""
 
     # -------------------- Pass 3: 独立买方质检官复核补漏 --------------------
+    final_items, final_summary = pass2_items, pass2_summary
     if (deadline is None or (deadline - time.time()) >= 35) and reading_memo:
         core_brief_slice = {
             k: existing_brief[k]
@@ -1734,13 +1737,14 @@ def extract_desk_proposal_items(
         pass3_prompt = f"""你是《生科标的研究台 V2》的独立买方质检官（QC Auditor）。下面有三份材料：① Pass 1 无损买方阅读笔记（原文实锤）；② Pass 2 生成的结构化提案草稿 JSON；③ 研究台现有核心底稿。
 请你以最苛刻的标准逐条核查草稿 JSON，直接输出**修补并完善后的最终 JSON 对象** `{{"summary":"...","items":[...]}}`。
 
-⚠️ 必须逐项检查并直接修复以下 6 项高频毛病：
-1. **漏损硬数字与单位核对**：Pass 1 笔记里记到的牛/基/熊三档估值与分适应症峰值/PoS、Q3 R&D/现金/跑道/FY EPS 模型修正、新女性或男性队列剂量与入组进展，草稿 JSON 有无漏掉或写浅？如有，立刻无损补进对应 `banks.assumptions` / `banks.peakBasis` / `expect.views` / `expect.insights` / `pipeline` / `warn`！同时严查所有营收/现金/费用数字的单位（`$000s` 千美元 vs `$M` 百万美元），严禁把千美元错标为百万美元！
-2. **`eff` 偷懒检查**：Pass 1 明确有读出核对清单（如 >90% RO、安全性、方向性分离、毛干与毛囊生物学）或评价指标全名（如 `TAHC, TAHW, TAHD, PRO, repigmentation`），草稿的 `expect.views.eff` 有无草率填成「未说明」或过度浓缩？如有，立刻全部无损补回并附 1 句英文原话！
-3. **复读旧闻、演进对比与防 SEC 季度覆盖**：草稿有无把【现有核心底稿】同一投行旧研报早已录过的数字当作新发现重复新建？若 `finance.quarters` 已有 SEC `10-Q/10-K/8-K` 记录的同一季度，严禁再用卖方研报去 `update`（须删除该冗余条）！`expect.views` 是否完整填写了 `chg`、`toneWhy`、`diffStatus`、`diffNote`（写清相对上次报告变了什么）？如有缺漏，立刻补全并更新 `summary` 中的「需要审核人注意」清单！
-4. **防免责模板污染**：若该机构无目标价（NA）而无 `ptNew`，草稿是否在 `banks.method` 错抄了通用估值模板（如 DCF/EV/EBITDA/P/E 等）？如有，必须删除 `method`！
-5. **去套话与格式红线**：删除「业绩平稳」「同类最佳潜力」「验证 AI 平台重要里程碑」等空洞套话；确保每条 `reason` 标明页码，每条 `target` 仅为单个白名单模块（严禁 `|`），保留且仅保留 1 条 `sources` 卡（`title`: `"{fname}"`, `url`: `"{doc_url}"`）。
-6. 只返回修复后的最终合法 JSON 对象 `{{"summary":"...","items":[...]}}`。
+⚠️ 必须逐项检查并直接修复以下 7 项高频毛病：
+1. **`expect.views` 必产核查（最高优先级）**：核对 Pass 1 笔记提及的每一个即将到来的读出（13w/26w/Ph2/Ph3/监管等），确认草稿 JSON 已为**每一个被讨论到的读出**产出独立 `expect.views` 条目（含完整 `eff`+英文原句、`frame`、`args`、`chg`、`toneWhy`、`diffStatus`、`diffNote`）；**严禁以“旧日期已录过”为由省略 `expect.views`**！若漏掉任何一条，必须立刻补全！
+2. **漏损硬数字与单位核对**：Pass 1 笔记里记到的牛/基/熊三档估值与分适应症峰值/PoS、Q3 R&D/现金/跑道/FY EPS 模型修正、新女性或男性队列剂量与入组进展，草稿 JSON 有无漏掉或写浅？如有，立刻无损补进对应 `banks.assumptions` / `banks.peakBasis` / `expect.views` / `expect.insights` / `pipeline` / `warn`！同时严查所有营收/现金/费用数字的单位（`$000s` 千美元 vs `$M` 百万美元），严禁把千美元错标为百万美元！
+3. **`eff` 偷懒检查**：Pass 1 明确有读出核对清单（如 >90% RO、安全性、方向性分离、毛干与毛囊生物学）或评价指标全名（如 `TAHC, TAHW, TAHD, PRO, repigmentation`），草稿的 `expect.views.eff` 有无草率填成「未说明」或过度浓缩？如有，立刻全部无损补回并附 1 句英文原话！
+4. **复读旧闻、演进对比与防 SEC 季度覆盖**：草稿有无把【现有核心底稿】同一投行旧研报早已录过的静态事实当作新发现重复新建？若 `finance.quarters` 已有 SEC `10-Q/10-K/8-K` 记录的同一季度，严禁再用卖方研报去 `update`（须删除该冗余条）！`expect.views` 是否完整填写了 `chg`、`toneWhy`、`diffStatus`、`diffNote`（写清相对上次报告变了什么）？如有缺漏，立刻补全并更新 `summary` 中的「需要审核人注意」清单！
+5. **防免责模板污染**：若该机构无目标价（NA）而无 `ptNew`，草稿是否在 `banks.method` 错抄了通用估值模板（如 DCF/EV/EBITDA/P/E 等）？如有，必须删除 `method`！
+6. **去套话与格式红线**：删除「业绩平稳」「同类最佳潜力」「验证 AI 平台重要里程碑」等空洞套话；确保每条 `reason` 标明页码，每条 `target` 仅为单个白名单模块（严禁 `|`），保留且仅保留 1 条 `sources` 卡（`title`: `"{fname}"`, `url`: `"{doc_url}"`）。
+7. 只返回修复后的最终合法 JSON 对象 `{{"summary":"...","items":[...]}}`。
 
 【Pass 1 无损买方阅读笔记】：
 {reading_memo[:16000]}
@@ -1765,11 +1769,54 @@ def extract_desk_proposal_items(
                 audited_items = _drop_redundant_sec_quarter_updates(audited_items, t_doc, is_internal)
                 audited_summary = str(parsed3.get("summary") or "").strip()
                 if audited_items:
-                    return audited_items, (audited_summary or pass2_summary)
+                    final_items, final_summary = audited_items, (audited_summary or pass2_summary)
         except Exception as e3:
             print(f"[WARN] Pass 3 QC audit skipped/fallback to Pass 2 for {tk} ({fname}): {e3}")
 
-    return pass2_items, pass2_summary
+    # -------------------- 预期管理专项补拆兜底 (Expectation Views Rescue) --------------------
+    if (
+        cat_titles
+        and not any(it.get("target") == "expect.views" for it in final_items)
+        and (deadline is None or deadline - time.time() >= 25)
+        and re.search(
+            r"(?i)(读出|预期|门槛|口径|定调|readout|interim|topline|endpoint|PoC|PDUFA|13\s*[w周]|26\s*[w周]|Ph\s*[123])",
+            doc_input_body,
+        )
+    ):
+        existing_views_slice = (existing_brief.get("expect.views") or [])[:15]
+        rescue_prompt = f"""你是《生科标的研究台 V2》的预期管理专项提取引擎。上述流程未能产出 `expect.views`，但本篇文献明确讨论了 {tk} 即将到来的读出/预期管理信息。
+请**只生成缺失的 `expect.views` 条目数组**，严格遵守：
+1. 对文献中每一个被讨论到的读出（只要匹配以下现有读出名之一），各产 1 条 `target:"expect.views"`（例如同时谈及 13 周与 26 周，则产 2 条！）；
+2. `cat` 严格选用：`{json.dumps(cat_titles[:10], ensure_ascii=False)}`；
+3. **严禁以旧日期已录过为由省略**：照样新建当次日期行，完整写明 `side` (`"{side_hint}"`)、`src`、`date`、`venue`、`eff`（含全部评价指标/核对清单与 1 句英文原话）、`frame`、`args`、`safety`、`focus`、`tone`、`chg`、`toneWhy`、`diffStatus`、`diffNote`（对比下方现有预期表写了哪些不变/细化/变化）、`full` (`"是"`)、`url` (`"{doc_url}"`)；
+4. 只返回合法 JSON：{{"items":[{{"action":"add","target":"expect.views","reason":"第X页 预期管理补拆","fields":{{...}}}}]}}。
+
+【现有 expect.views 对照】：
+{json.dumps(existing_views_slice, ensure_ascii=False, separators=(",", ":"))}
+
+【文献名称】：{fname}
+【口径分类】：{role_label}
+【{doc_input_label}】：
+{doc_input_body[:14000]}"""
+        try:
+            raw_r, _ = _call_analyst_gemini(call_gemini_fn, api_keys, rescue_prompt, expect_json=True)
+            if raw_r:
+                parsed_r = _parse_json_safe(raw_r)
+                raw_items_r = parsed_r.get("items") or parsed_r.get("proposals") or []
+                rescue_norm = normalize_proposal_items(
+                    raw_items_r,
+                    default_date=bj_today,
+                    default_src=fname,
+                    default_url=doc_url,
+                )
+                rescue_views = [it for it in rescue_norm if it.get("target") == "expect.views"][:4]
+                if rescue_views:
+                    final_items = rescue_views + final_items
+                    print(f"[INFO] Rescued {len(rescue_views)} expect.views items for {tk} ({fname})")
+        except Exception as re_e:
+            print(f"[WARN] Expect.views rescue skipped for {tk} ({fname}): {re_e}")
+
+    return final_items, final_summary
 
 
 def sync_vault_doc_to_desk(
