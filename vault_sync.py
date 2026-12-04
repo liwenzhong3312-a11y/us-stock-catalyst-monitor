@@ -1535,6 +1535,11 @@ def translate_pdf_preserve_layout_side_by_side(
     if cur_batch:
         batches.append(cur_batch)
 
+    if deadline is not None and len(batches) > 35:
+        raise RuntimeError(
+            f"Oversized PDF skipped in cloud 14-min job ({len(batches)} batches > 35 limit, zero API calls spent): {file_name}"
+        )
+
     trans_map = {}
     for b_idx, batch in enumerate(batches):
         if deadline and time.time() > deadline:
@@ -1971,6 +1976,20 @@ def sync_drive_vault(
         except Exception as e:
             print(f"[WARN] Failed syncing website artifact {fmeta['name']}: {e}")
 
+    # 云盘 -> 研究台断点自动自愈：优先在翻译队列之前补齐已入 Vault 表但尚未进入 Firestore proposals 的文献，避免被大文件阻塞
+    if not deadline or deadline - time.time() >= 55:
+        try:
+            import desk_bridge
+            desk_bridge.reconcile_unsynced_vault_docs_to_desk(
+                access_token,
+                api_keys,
+                call_gemini_with_rotation,
+                download_drive_file_bytes,
+                deadline=deadline,
+            )
+        except Exception as re_err:
+            print(f"[WARN] Vault->Desk reconciliation skipped: {re_err}")
+
     # 2. 巡检各持仓标的的 01_公司内部官方口径、02_外部投行与独立研报（以及标的根目录直接放入的文件）
     # 先汇总所有待翻译文件，并按文件体积从小到大排序（优先在 20~40 秒内快速完成常规 4~25 页个股研报/纪要，最后处理 60~70 页大型行业书册，彻底杜绝大文件排在队首阻塞后续文件）
     pending_candidates = []
@@ -2163,19 +2182,5 @@ def sync_drive_vault(
         except Exception as e:
             _FAILED_FILE_IDS_THIS_PROCESS.add(fmeta["id"])
             print(f"[WARN] Vault file process failed for {fname}: {e}")
-
-    # 云盘 -> 研究台断点自动自愈：自动补齐近 7 天已入 Vault 表但尚未进入 Firestore proposals 的文献
-    if not deadline or deadline - time.time() >= 55:
-        try:
-            import desk_bridge
-            desk_bridge.reconcile_unsynced_vault_docs_to_desk(
-                access_token,
-                api_keys,
-                call_gemini_with_rotation,
-                download_drive_file_bytes,
-                deadline=deadline,
-            )
-        except Exception as re_err:
-            print(f"[WARN] Vault->Desk reconciliation skipped: {re_err}")
 
     return knowledge_by_ticker

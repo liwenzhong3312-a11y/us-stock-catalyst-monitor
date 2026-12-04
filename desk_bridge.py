@@ -1495,6 +1495,40 @@ def _build_desk_existing_brief(tk, t_doc, bj_today):
     return {k: v for k, v in raw_brief.items() if v not in (None, "", [], {})}
 
 
+def _drop_redundant_sec_quarter_updates(items, t_doc, is_internal):
+    """外部卖方研报禁止对已有 SEC 10-Q/10-K/8-K 来源的季度财报执行冗余 update。"""
+    if is_internal or not items:
+        return items
+    quarters = ((t_doc or {}).get("finance") or {}).get("quarters") or []
+    sec_indices = set()
+    sec_periods = set()
+    for i, q in enumerate(quarters):
+        if not isinstance(q, dict):
+            continue
+        src_low = str(q.get("src") or "").lower()
+        if any(tag in src_low for tag in ("10-q", "10-k", "8-k")):
+            sec_indices.add(i)
+            p = str(q.get("period") or "").strip().lower()
+            if p:
+                sec_periods.add(p)
+    if not sec_indices and not sec_periods:
+        return items
+
+    kept = []
+    for it in items:
+        if (
+            isinstance(it, dict)
+            and it.get("target") == "finance.quarters"
+            and it.get("action") == "update"
+        ):
+            idx = it.get("index")
+            period_low = str((it.get("fields") or {}).get("period") or "").strip().lower()
+            if idx in sec_indices or (period_low and period_low in sec_periods):
+                continue
+        kept.append(it)
+    return kept
+
+
 def _call_analyst_gemini(call_gemini_fn, api_keys, prompt, expect_json=True):
     """兼容支持 prefer_strongest 参数的 Gemini 调用器与旧版测试桩。"""
     try:
@@ -1586,6 +1620,7 @@ def extract_desk_proposal_items(
    - 时间表相比常规预期有无提前、推迟或不确定性。
 4. 【季度实数财务、现金跑道与卖方模型修正】：
    - Q3/最新季度现金与有价证券、R&D 费用（及同比 %）、SG&A（及同比 %）、净亏损、跑道指引（如 `H2:28`）；
+   - ⚠️ 财务表格必须先核对表头单位（`$ in thousands` / `$000s` / `$K` 还是 `$ in millions` / `$M`），临床阶段生科公司营收常以千美元计，严禁把 `$837K`（`$0.84M`）错写成 `$837M`！
    - 卖方对 FY26/27/28 EPS、OpEx 或收入预测的具体上修/下修数字（旧值→新值）。
 5. 【竞品数据、机制验证、商业化与 KOL 论据】：
    - 提到的竞品分子、临床机制验证证据（如内异症痛经/非经期盆腔痛减少同时保留性激素水平等具体结果）、定价/市场规模/痛点/商业化路径（如自费/DTC）或医生反馈。
@@ -1638,7 +1673,7 @@ def extract_desk_proposal_items(
      - **先比对 `catalysts`**：已有催化剂绝不重复新建；仅披露了全新未收录里程碑时才 `add`。
      - **凡时间表推迟、入组变慢或与公司/机构既往口径矛盾**，必须写 `warn`（填 `before` / `after` / `detail`）。
    - **支柱 ④ 财务跑道与季度修正（`finance.quarters` / `banks.assumptions`）**：
-     - 严禁用研报覆盖 SEC 10-Q/10-K 已核定的 `finance` 主表字段；卖方模型 EPS/OpEx 调整写进 `banks.assumptions`。仅当文献完整披露了 `finance.quarters` 尚未收录的最新季度实际财报数字时，才新建 `finance.quarters`（`period`, `end`, `cash`, `opcf`, `rd`, `sga`, `netLoss`, `revenue`, `src`, `url`）。
+     - 严禁用研报覆盖 SEC 10-Q/10-K 已核定的 `finance` 主表字段；若现有 `finance.quarters` 已存在该季度且 `src` 来自 SEC `10-Q` / `10-K` / `8-K`，**严禁再用卖方研报提议 `update` 该季度（哪怕仅追加来源也不允许）**；卖方模型 EPS/OpEx 调整写进 `banks.assumptions`。仅当该季度尚未收录且文献完整披露实际财报数字时，才新建 `finance.quarters`（`period`, `end`, `cash`, `opcf`, `rd`, `sga`, `netLoss`, `revenue`, `src`, `url`）。
    - **支柱 ⑤ 竞品对比、机制验证与商业化洞见（`compLog` / `competitors` / `market.*` / `expect.insights`）**：
      - 竞品动态与机制证据写入 `compLog`（投行转述填 `etype:"第三方评论"`，如涉及具体适应症如内异症/脱发需写清数字与样本）或补充 `competitors`；
      - 市场渗透/痛点/GTM/KOL 观点写入对应 `market.assumptions` / `market.pains` / `market.studies` / `market.voices` / `market.analogs` / `market.gtm` / `market.funnel`（标 `seg`: `"男性"|"女性"|"男女合计"` 与 `src`）；
@@ -1680,6 +1715,7 @@ def extract_desk_proposal_items(
             default_src=fname,
             default_url=doc_url,
         )
+        pass2_items = _drop_redundant_sec_quarter_updates(pass2_items, t_doc, is_internal)
         pass2_summary = str(parsed2.get("summary") or "").strip()
         if not pass2_items:
             return [], ""
@@ -1699,9 +1735,9 @@ def extract_desk_proposal_items(
 请你以最苛刻的标准逐条核查草稿 JSON，直接输出**修补并完善后的最终 JSON 对象** `{{"summary":"...","items":[...]}}`。
 
 ⚠️ 必须逐项检查并直接修复以下 6 项高频毛病：
-1. **漏损硬数字**：Pass 1 笔记里记到的牛/基/熊三档估值与分适应症峰值/PoS、Q3 R&D/现金/跑道/FY EPS 模型修正、新女性或男性队列剂量与入组进展，草稿 JSON 有无漏掉或写浅？如有，立刻无损补进对应 `banks.assumptions` / `banks.peakBasis` / `expect.views` / `expect.insights` / `pipeline` / `warn`！
+1. **漏损硬数字与单位核对**：Pass 1 笔记里记到的牛/基/熊三档估值与分适应症峰值/PoS、Q3 R&D/现金/跑道/FY EPS 模型修正、新女性或男性队列剂量与入组进展，草稿 JSON 有无漏掉或写浅？如有，立刻无损补进对应 `banks.assumptions` / `banks.peakBasis` / `expect.views` / `expect.insights` / `pipeline` / `warn`！同时严查所有营收/现金/费用数字的单位（`$000s` 千美元 vs `$M` 百万美元），严禁把千美元错标为百万美元！
 2. **`eff` 偷懒检查**：Pass 1 明确有读出核对清单（如 >90% RO、安全性、方向性分离、毛干与毛囊生物学）或评价指标全名（如 `TAHC, TAHW, TAHD, PRO, repigmentation`），草稿的 `expect.views.eff` 有无草率填成「未说明」或过度浓缩？如有，立刻全部无损补回并附 1 句英文原话！
-3. **复读旧闻与演进对比**：草稿有无把【现有核心底稿】同一投行旧研报早已录过的数字当作新发现重复新建？`expect.views` 是否完整填写了 `chg`、`toneWhy`、`diffStatus`、`diffNote`（写清相对上次报告变了什么）？如有缺漏，立刻补全并更新 `summary` 中的「需要审核人注意」清单！
+3. **复读旧闻、演进对比与防 SEC 季度覆盖**：草稿有无把【现有核心底稿】同一投行旧研报早已录过的数字当作新发现重复新建？若 `finance.quarters` 已有 SEC `10-Q/10-K/8-K` 记录的同一季度，严禁再用卖方研报去 `update`（须删除该冗余条）！`expect.views` 是否完整填写了 `chg`、`toneWhy`、`diffStatus`、`diffNote`（写清相对上次报告变了什么）？如有缺漏，立刻补全并更新 `summary` 中的「需要审核人注意」清单！
 4. **防免责模板污染**：若该机构无目标价（NA）而无 `ptNew`，草稿是否在 `banks.method` 错抄了通用估值模板（如 DCF/EV/EBITDA/P/E 等）？如有，必须删除 `method`！
 5. **去套话与格式红线**：删除「业绩平稳」「同类最佳潜力」「验证 AI 平台重要里程碑」等空洞套话；确保每条 `reason` 标明页码，每条 `target` 仅为单个白名单模块（严禁 `|`），保留且仅保留 1 条 `sources` 卡（`title`: `"{fname}"`, `url`: `"{doc_url}"`）。
 6. 只返回修复后的最终合法 JSON 对象 `{{"summary":"...","items":[...]}}`。
@@ -1726,6 +1762,7 @@ def extract_desk_proposal_items(
                     default_src=fname,
                     default_url=doc_url,
                 )
+                audited_items = _drop_redundant_sec_quarter_updates(audited_items, t_doc, is_internal)
                 audited_summary = str(parsed3.get("summary") or "").strip()
                 if audited_items:
                     return audited_items, (audited_summary or pass2_summary)
