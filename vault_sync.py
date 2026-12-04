@@ -61,7 +61,12 @@ VAULT_ANALYST_MODELS = [
 _KEY_INDEX = 0
 _MODEL_COOLDOWN_UNTIL = {}
 _FAILED_FILE_IDS_THIS_PROCESS = set()
-_VAULT_STATIC_CACHE = {"root": None, "sync_folder": None}
+_VAULT_STATIC_CACHE = {"root": None, "sync_folder": None, "study_folder": None}
+
+
+class TranslationCheckpointPaused(Exception):
+    """云端大文件分轮次断点续传暂停异常（非错误，下一轮次自动接力）。"""
+    pass
 
 
 def parse_api_keys(raw_key_str):
@@ -142,6 +147,86 @@ def drive_find_or_create_folder(access_token, name, parent_id=None):
     )
 
 
+def _drive_find_file_by_name(access_token, folder_id, fname):
+    safe_name = str(fname or "").replace("\\", "\\\\").replace("'", "\\'")
+    q = f"'{folder_id}' in parents and name='{safe_name}' and trashed=false"
+    url = "https://www.googleapis.com/drive/v3/files?" + urllib.parse.urlencode(
+        {"q": q, "fields": "files(id,name,mimeType,modifiedTime,size)", "pageSize": 10}
+    )
+    res = http_json(url, headers={"Authorization": f"Bearer {access_token}"})
+    files = res.get("files") or []
+    return files[0] if files else None
+
+
+def _drive_upsert_json_file(access_token, folder_id, fname, payload_obj, existing_file_id=None):
+    boundary = "===AntigravityVaultCkptBoundary==="
+    meta = {"name": fname, "mimeType": "application/json"}
+    if not existing_file_id:
+        meta["parents"] = [folder_id]
+    json_bytes = json.dumps(payload_obj, ensure_ascii=False).encode("utf-8")
+    multipart = (
+        (
+            f"--{boundary}\r\n"
+            f"Content-Type: application/json; charset=UTF-8\r\n\r\n"
+            f"{json.dumps(meta, ensure_ascii=False)}\r\n"
+            f"--{boundary}\r\n"
+            f"Content-Type: application/json; charset=UTF-8\r\n\r\n"
+        ).encode("utf-8")
+        + json_bytes
+        + f"\r\n--{boundary}--\r\n".encode("utf-8")
+    )
+    if existing_file_id:
+        upload_url = f"https://www.googleapis.com/upload/drive/v3/files/{existing_file_id}?uploadType=multipart&fields=id,name"
+        method = "PATCH"
+    else:
+        upload_url = "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name"
+        method = "POST"
+    raw_resp = _drive_urlopen_read(
+        lambda: urllib.request.Request(
+            upload_url,
+            data=multipart,
+            headers={
+                "Authorization": f"Bearer {access_token}",
+                "Content-Type": f"multipart/related; boundary={boundary}",
+            },
+            method=method,
+        ),
+        timeout=45,
+        max_attempts=4,
+    )
+    info = json.loads(raw_resp.decode("utf-8"))
+    return info.get("id") or existing_file_id
+
+
+def _drive_delete_file_safe(access_token, file_id):
+    if not file_id:
+        return
+    try:
+        req = urllib.request.Request(
+            f"https://www.googleapis.com/drive/v3/files/{file_id}",
+            headers={"Authorization": f"Bearer {access_token}"},
+            method="DELETE",
+        )
+        urllib.request.urlopen(req, timeout=20).close()
+    except Exception as de:
+        print(f"[WARN] Failed cleaning temp checkpoint {file_id}: {de}")
+
+
+def move_drive_file(access_token, file_id, target_folder_id, old_parent_id=None):
+    """原位零流量将 Google Drive 文件移动到新文件夹。"""
+    if not old_parent_id:
+        meta = http_json(
+            f"https://www.googleapis.com/drive/v3/files/{file_id}?fields=id,parents",
+            headers={"Authorization": f"Bearer {access_token}"},
+        )
+        old_parent_id = ",".join(meta.get("parents") or [])
+    params = {"addParents": target_folder_id, "fields": "id,name,parents"}
+    if old_parent_id:
+        params["removeParents"] = old_parent_id
+    url = f"https://www.googleapis.com/drive/v3/files/{file_id}?" + urllib.parse.urlencode(params)
+    return http_json(url, method="PATCH", headers={"Authorization": f"Bearer {access_token}"})
+
+
 def is_translated_or_temp_file(fname):
     """判断文件是否为已生成的翻译稿或临时转换文件，防止重复死循环翻译"""
     if not fname:
@@ -157,6 +242,7 @@ def is_translated_or_temp_file(fname):
             "【中英对照PDF】",
             "_temp_bilingual_",
             "_temp_office_conv_",
+            "_temp_trans_ckpt_",
         )
     ):
         return True
@@ -377,6 +463,13 @@ def ensure_vault_folders(access_token, portfolio, api_keys=None, auto_discover_n
         )
         _VAULT_STATIC_CACHE["sync_folder"] = sync_folder
 
+    study_folder = _VAULT_STATIC_CACHE.get("study_folder")
+    if not study_folder:
+        study_folder = drive_find_or_create_folder(
+            access_token, "01_行业学习与方法论资料库 (Study_Library)", root["id"]
+        )
+        _VAULT_STATIC_CACHE["study_folder"] = study_folder
+
     stocks_map = {}
 
     # 先拉取根目录下现有的全部子文件夹，避免重复查询并支持自动发现用户手动新建的标的文件夹
@@ -432,7 +525,7 @@ def ensure_vault_folders(access_token, portfolio, api_keys=None, auto_discover_n
         new_candidates = []
         for ef in existing_root_folders:
             ef_name = ef.get("name", "").strip()
-            if ef_name.startswith("00_") or ef_name.startswith("."):
+            if re.match(r"^\d{2}_", ef_name) or ef_name.startswith("."):
                 continue
             m_tk = re.match(r"^([A-Za-z]{2,6})(?:[_\-\s]+(.*))?$", ef_name)
             if not m_tk:
@@ -511,7 +604,12 @@ def ensure_vault_folders(access_token, portfolio, api_keys=None, auto_discover_n
                 except Exception as e:
                     print(f"[WARN] Auto-registering {tk_up} to Portfolio failed: {e}")
 
-    return {"root": root, "sync_folder": sync_folder, "stocks": stocks_map}
+    return {
+        "root": root,
+        "sync_folder": sync_folder,
+        "study_folder": study_folder,
+        "stocks": stocks_map,
+    }
 
 
 def list_folder_files(access_token, folder_id):
@@ -1492,7 +1590,7 @@ def _extract_page_translatable_blocks(page):
 
 
 def translate_pdf_preserve_layout_side_by_side(
-    api_keys, stock, role_type, file_name, raw_pdf_bytes, deadline=None
+    api_keys, stock, role_type, file_name, raw_pdf_bytes, deadline=None, checkpoint_ctx=None
 ):
     """
     原版排版 100% 保留的【左英文原版页面 + 右同版式中文原位替换页面】双拼 PDF 翻译引擎：
@@ -1535,14 +1633,54 @@ def translate_pdf_preserve_layout_side_by_side(
     if cur_batch:
         batches.append(cur_batch)
 
-    if deadline is not None and len(batches) > 35:
+    if deadline is not None and len(batches) > 35 and not checkpoint_ctx:
         raise RuntimeError(
             f"Oversized PDF skipped in cloud 14-min job ({len(batches)} batches > 35 limit, zero API calls spent): {file_name}"
         )
 
     trans_map = {}
+    ckpt_file_id = None
+    ckpt_token = (checkpoint_ctx or {}).get("access_token")
+    ckpt_folder_id = (checkpoint_ctx or {}).get("folder_id")
+    ckpt_source_id = (checkpoint_ctx or {}).get("file_id")
+    ckpt_fname = f"_temp_trans_ckpt_{ckpt_source_id}.json" if ckpt_source_id else ""
+    if ckpt_token and ckpt_folder_id and ckpt_fname:
+        try:
+            ckpt_meta = _drive_find_file_by_name(ckpt_token, ckpt_folder_id, ckpt_fname)
+            if ckpt_meta:
+                ckpt_file_id = ckpt_meta["id"]
+                ckpt_bytes = download_drive_file_bytes(ckpt_token, ckpt_meta)
+                ckpt_data = json.loads(ckpt_bytes.decode("utf-8", errors="replace"))
+                if isinstance(ckpt_data.get("trans_map"), dict):
+                    trans_map.update(ckpt_data["trans_map"])
+                    print(
+                        f"[INFO] Resumed checkpoint for {file_name}: {len(trans_map)}/{len(payload_blocks)} blocks already translated"
+                    )
+        except Exception as ce:
+            print(f"[WARN] Could not load checkpoint for {file_name}, starting fresh: {ce}")
+
+    new_batches_this_run = 0
     for b_idx, batch in enumerate(batches):
-        if deadline and time.time() > deadline:
+        if all(k in trans_map for k, _ in batch):
+            continue
+        if checkpoint_ctx:
+            if deadline and time.time() > deadline - 55:
+                if new_batches_this_run > 0 and ckpt_token and ckpt_folder_id and ckpt_fname:
+                    try:
+                        ckpt_file_id = _drive_upsert_json_file(
+                            ckpt_token,
+                            ckpt_folder_id,
+                            ckpt_fname,
+                            {"file_name": file_name, "total_batches": len(batches), "trans_map": trans_map},
+                            existing_file_id=ckpt_file_id,
+                        )
+                    except Exception as se:
+                        print(f"[WARN] Failed saving checkpoint for {file_name}: {se}")
+                done_cnt = sum(1 for b in batches if all(k in trans_map for k, _ in b))
+                raise TranslationCheckpointPaused(
+                    f"Saved checkpoint {done_cnt}/{len(batches)} batches for {file_name}"
+                )
+        elif deadline and time.time() > deadline:
             raise TimeoutError(
                 f"Approaching job time limit on batch {b_idx+1}/{len(batches)} for {file_name}"
             )
@@ -1560,6 +1698,17 @@ def translate_pdf_preserve_layout_side_by_side(
             api_keys, prompt, expect_json=False, deep_thinking=False
         )
         if not resp_text:
+            if checkpoint_ctx and new_batches_this_run > 0 and ckpt_token and ckpt_folder_id and ckpt_fname:
+                try:
+                    ckpt_file_id = _drive_upsert_json_file(
+                        ckpt_token,
+                        ckpt_folder_id,
+                        ckpt_fname,
+                        {"file_name": file_name, "total_batches": len(batches), "trans_map": trans_map},
+                        existing_file_id=ckpt_file_id,
+                    )
+                except Exception:
+                    pass
             raise RuntimeError(
                 f"Gemini API returned empty response on batch {b_idx+1}/{len(batches)} for {file_name}; aborting to prevent untranslated PDF"
             )
@@ -1568,9 +1717,21 @@ def translate_pdf_preserve_layout_side_by_side(
         )
         for k, v in matches:
             trans_map[k.strip()] = v.strip()
+        new_batches_this_run += 1
         print(
             f"[INFO] Translated batch {b_idx+1}/{len(batches)} ({len(matches)}/{len(batch)} blocks) via {used_model} for {file_name}"
         )
+        if checkpoint_ctx and new_batches_this_run % 6 == 0 and ckpt_token and ckpt_folder_id and ckpt_fname:
+            try:
+                ckpt_file_id = _drive_upsert_json_file(
+                    ckpt_token,
+                    ckpt_folder_id,
+                    ckpt_fname,
+                    {"file_name": file_name, "total_batches": len(batches), "trans_map": trans_map},
+                    existing_file_id=ckpt_file_id,
+                )
+            except Exception as se:
+                print(f"[WARN] Periodic checkpoint save failed for {file_name}: {se}")
 
     min_required = max(1, int(len(payload_blocks) * 0.55))
     if len(trans_map) < min_required:
@@ -1670,6 +1831,8 @@ def translate_pdf_preserve_layout_side_by_side(
     summary_text, _ = call_gemini_with_rotation(
         api_keys, summary_prompt, expect_json=False, deep_thinking=False
     )
+    if ckpt_token and ckpt_file_id:
+        _drive_delete_file_safe(ckpt_token, ckpt_file_id)
     return dual_pdf_bytes, (summary_text or sample_cn[:350]), (clean_source_text or full_cn_text)
 
 
@@ -1881,8 +2044,10 @@ def sync_drive_vault(
     vault_tree = ensure_vault_folders(access_token, portfolio, api_keys=api_keys)
     processed_count = 0
 
-    # 一次性批量拉取全部 Vault 文件夹（00_ 同步目录 + 所有标的 3 个目录）的文件列表，将 ~34 次 API 请求压至 3 次
+    # 一次性批量拉取全部 Vault 文件夹（00_ 同步目录 + 01_ 学习目录 + 所有标的 3 个目录）的文件列表，将 ~34 次 API 请求压至 3 次
     all_target_folder_ids = [vault_tree["sync_folder"]["id"]]
+    if vault_tree.get("study_folder"):
+        all_target_folder_ids.append(vault_tree["study_folder"]["id"])
     for s_folders in vault_tree["stocks"].values():
         for role_key in ("internal", "external", "folder"):
             all_target_folder_ids.append(s_folders[role_key]["id"])
@@ -2182,5 +2347,144 @@ def sync_drive_vault(
         except Exception as e:
             _FAILED_FILE_IDS_THIS_PROCESS.add(fmeta["id"])
             print(f"[WARN] Vault file process failed for {fname}: {e}")
+
+    # 3. 巡检 01_行业学习与方法论资料库 (Study_Library)：最低优先级，支持跨轮次断点续传，绝不写入任何个股研究台
+    study_folder = vault_tree.get("study_folder")
+    if study_folder and processed_count < max_files_per_pass and (not deadline or deadline - time.time() >= 120):
+        study_files = normalize_folder_filenames(
+            access_token, files_by_folder.get(study_folder["id"], [])
+        )
+        existing_study_names = {f["name"] for f in study_files}
+        study_candidates = []
+        for fmeta in study_files:
+            fname = fmeta["name"]
+            if is_translated_or_temp_file(fname):
+                continue
+            base_name = os.path.splitext(fname)[0]
+            if f"{base_name}[译].pdf" in existing_study_names or f"{base_name} [译].pdf" in existing_study_names:
+                continue
+            v_id = f"STUDY_{fmeta['id']}_{fmeta.get('modifiedTime', '')[:16]}"
+            if v_id in processed_vault_ids:
+                continue
+            study_candidates.append(
+                (
+                    fmeta["id"] in _FAILED_FILE_IDS_THIS_PROCESS,
+                    int(fmeta.get("size") or 300000),
+                    existing_study_names,
+                    fmeta,
+                    v_id,
+                )
+            )
+        study_candidates.sort(key=lambda item: (item[0], item[1]))
+        study_stock = {"ticker": "STUDY", "company": "行业学习与方法论资料"}
+        study_role = "行业学习与方法论资料库"
+
+        for _was_failed, _fsize, existing_study_names, fmeta, v_id in study_candidates:
+            if processed_count >= max_files_per_pass:
+                break
+            if deadline and deadline - time.time() < 120:
+                break
+            fname = fmeta["name"]
+            base_name = os.path.splitext(fname)[0]
+            mime = fmeta.get("mimeType", "")
+            print(f"[INFO] Translating study library file (checkpoint-enabled): {fname} (size={_fsize})")
+            try:
+                fname_low = fname.lower()
+                mime_low = mime.lower()
+                is_pdf = (
+                    "pdf" in mime_low
+                    or fname_low.endswith(".pdf")
+                    or mime_low in ("application/vnd.google-apps.document", "application/vnd.google-apps.presentation")
+                )
+                is_office = (
+                    fname_low.endswith((".docx", ".doc", ".pptx", ".ppt"))
+                    or "wordprocessingml" in mime_low
+                    or "msword" in mime_low
+                    or "presentationml" in mime_low
+                    or "powerpoint" in mime_low
+                )
+                ckpt_ctx = {
+                    "access_token": access_token,
+                    "folder_id": study_folder["id"],
+                    "file_id": fmeta["id"],
+                }
+                dual_pdf_bytes = None
+                summary = ""
+                bilingual_md = ""
+                if is_pdf:
+                    raw_bytes = download_drive_file_bytes(access_token, fmeta)
+                    dual_pdf_bytes, summary, bilingual_md = translate_pdf_preserve_layout_side_by_side(
+                        api_keys, study_stock, study_role, fname, raw_bytes,
+                        deadline=deadline, checkpoint_ctx=ckpt_ctx,
+                    )
+                elif is_office:
+                    pdf_bytes = convert_office_file_to_pdf_bytes(access_token, fmeta)
+                    dual_pdf_bytes, summary, bilingual_md = translate_pdf_preserve_layout_side_by_side(
+                        api_keys, study_stock, study_role, fname, pdf_bytes,
+                        deadline=deadline, checkpoint_ctx=ckpt_ctx,
+                    )
+                else:
+                    raw_bytes = download_drive_file_bytes(access_token, fmeta)
+                    text_content = raw_bytes.decode("utf-8", errors="replace")
+                    prompt = f"""请将以下生物医药【{study_role}】文档（{fname}）逐段翻译为严格左右双栏中英对照格式（每段严格使用 [EN] 英文原文 与 [CN] 中文精译 标签成对输出），并在开头提炼 300 字以内的核心要点：\n\n{text_content[:25000]}"""
+                    bilingual_md, _ = call_gemini_with_rotation(
+                        api_keys, prompt, expect_json=False, deep_thinking=True
+                    )
+                    summary = (bilingual_md or "")[:400]
+
+                if dual_pdf_bytes:
+                    pdf_link, doc_link = upload_pdf_bytes_to_drive(
+                        access_token, study_folder["id"], base_name, dual_pdf_bytes
+                    )
+                else:
+                    if not bilingual_md or len(bilingual_md.strip()) < 80 or "文档解析为空" in bilingual_md:
+                        print(f"[WARN] Skipping study PDF creation for {fname}: translation empty or invalid.")
+                        continue
+                    styled_html = markdown_to_styled_html(
+                        f"[STUDY] {base_name} (中英对照精译版)",
+                        f"分类：{study_role} ｜ 原始文件：{fname}",
+                        summary,
+                        bilingual_md,
+                    )
+                    pdf_link, doc_link = create_bilingual_doc_and_pdf_in_drive(
+                        access_token, study_folder["id"], base_name, styled_html
+                    )
+                existing_study_names.add(f"{base_name}[译].pdf")
+                bj_time = (
+                    datetime.datetime.now(datetime.timezone.utc)
+                    + datetime.timedelta(hours=8)
+                ).strftime("%Y-%m-%d %H:%M:%S")
+                append_vault_sheet_row(
+                    access_token,
+                    [
+                        bj_time,
+                        "STUDY",
+                        study_role,
+                        fname,
+                        summary,
+                        pdf_link,
+                        doc_link,
+                        fmeta.get("webViewLink", ""),
+                        v_id,
+                    ],
+                )
+                if send_pushplus_fn and push_token:
+                    send_pushplus_fn(
+                        push_token,
+                        f"📚【学习资料双语版已生成】{base_name[:22]}",
+                        f"<div style='font-family:sans-serif;line-height:1.68;font-size:14px;'>"
+                        f"<p><b>目录：</b>01_行业学习与方法论资料库<br/><b>原始文件：</b>{html.escape(fname)}<br/><b>生成译稿：</b>{html.escape(base_name)}[译].pdf（已保存在学习目录内，未写入个股研究台）</p>"
+                        f"<div style='background:rgba(128,128,128,0.12);border-left:4px solid #f59e0b;padding:10px 12px;margin:10px 0;border-radius:4px;white-space:pre-wrap;font-size:14px;'><b>【全书核心提炼】</b>\n{html.escape(summary)}</div>"
+                        f"<p style='margin-top:10px;'><a href='{pdf_link}'>👉 点击打开/下载 {html.escape(base_name)}[译].pdf</a></p>"
+                        f"</div>",
+                    )
+                processed_vault_ids.add(v_id)
+                processed_count += 1
+            except TranslationCheckpointPaused as cp_err:
+                print(f"[INFO] Study library checkpoint paused (will auto-resume next pass): {cp_err}")
+                break
+            except Exception as se:
+                _FAILED_FILE_IDS_THIS_PROCESS.add(fmeta["id"])
+                print(f"[WARN] Study library file process failed for {fname}: {se}")
 
     return knowledge_by_ticker
