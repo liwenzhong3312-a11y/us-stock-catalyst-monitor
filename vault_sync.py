@@ -49,6 +49,15 @@ VAULT_DEEP_MODELS = [
     "gemini-3.5-flash",
 ]
 
+VAULT_ANALYST_MODELS = [
+    "gemini-4-hydrogen",
+    "gemini-3-flash-preview",
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+    "gemini-flash-lite-latest",
+    "gemini-3.5-flash",
+]
+
 _KEY_INDEX = 0
 _MODEL_COOLDOWN_UNTIL = {}
 _FAILED_FILE_IDS_THIS_PROCESS = set()
@@ -943,7 +952,13 @@ def download_drive_file_bytes(access_token, file_meta):
 
 
 def call_gemini_with_rotation(
-    api_keys, prompt, inline_bytes=None, inline_mime=None, expect_json=False, deep_thinking=False
+    api_keys,
+    prompt,
+    inline_bytes=None,
+    inline_mime=None,
+    expect_json=False,
+    deep_thinking=False,
+    prefer_strongest=False,
 ):
     """支持多 Key 自动轮询切换 + 原生 PDF 多模态输入的 Gemini 调用器"""
     global _KEY_INDEX
@@ -958,7 +973,12 @@ def call_gemini_with_rotation(
     parts.append({"text": prompt})
 
     now_ts = time.time()
-    base_models = VAULT_DEEP_MODELS if deep_thinking else VAULT_MODELS
+    if prefer_strongest:
+        base_models = VAULT_ANALYST_MODELS
+    elif deep_thinking:
+        base_models = VAULT_DEEP_MODELS
+    else:
+        base_models = VAULT_MODELS
     active_models = [m for m in base_models if now_ts >= _MODEL_COOLDOWN_UNTIL.get(m, 0)]
     if not active_models:
         _MODEL_COOLDOWN_UNTIL.clear()

@@ -1495,6 +1495,39 @@ def _build_desk_existing_brief(tk, t_doc, bj_today):
     return {k: v for k, v in raw_brief.items() if v not in (None, "", [], {})}
 
 
+def _call_analyst_gemini(call_gemini_fn, api_keys, prompt, expect_json=True):
+    """兼容支持 prefer_strongest 参数的 Gemini 调用器与旧版测试桩。"""
+    try:
+        return call_gemini_fn(
+            api_keys,
+            prompt,
+            expect_json=expect_json,
+            deep_thinking=True,
+            prefer_strongest=True,
+        )
+    except TypeError as te:
+        if "prefer_strongest" in str(te):
+            return call_gemini_fn(
+                api_keys,
+                prompt,
+                expect_json=expect_json,
+                deep_thinking=True,
+            )
+        raise
+
+
+_GOLD_FEW_SHOT = """【高分黄金范例（写法示范，严禁照抄其中具体标的数据）】：
+1. `summary` 必须写清三段：① 一句话定位文献及真正增量变化；② `需要审核人注意：(1)... (2)...`（点明口径冲突、时间表变化、未说明统计口径或模型调整）；③ `未写入任何模块的页码与原因：...；现有已覆盖未重复写入的旧事实：...`。
+   - 示范：`需要审核人注意：(1) 本文披露两个女性 PHL 开放标签队列（300mg 与 1200mg）已开始入组但数据时间待定（TBD）；(2) 机构对本项目未设目标价（Price Target: NA），已省略 ptNew 与通用估值法；(3) 2035 年 5.1 亿美元峰值与 65 天半衰期既往已有记录，未重复新建。未写入页码与原因：第 4–10 页通用披露与行业声明页。`
+2. `banks` 示范（有完整三档拆解时，绝不丢失分适应症峰值与 PoS）：
+   - `fields`: `{"date":"2026-11-12","firm":"示例投行","action":"重申","rating":"Buy","ptNew":16,"bullV":19,"bearV":4,"pos":"PHL 65%、内异症 60%","peak":"$3.2B（PHL $2.3B + 内异症 $900M）","peakBasis":"分情景概率调整：牛市 $19（PHL $2.7B/75% + 内异症 $1.0B/70%）；基准 $16（PHL $2.3B/65% + 内异症 $900M/60%）；熊市 $4（PHL $900M/25% + 内异症 $300M/20%）","thesis":"维持买入，$16 目标价不变，聚焦 13 周 4 项因果链信号与内异症验证","assumptions":"Q3 R&D/SG&A/现金更新；三档完整分拆如 peakBasis；FY26–28 EPS 模型修正（原→新）","basisSrc":"研报全文 11/12"}`
+   - 若原文写 `Price Target: NA`，则省略 `ptNew` 与通用免责 `method`！
+3. `expect.views` 示范（禁止把核对清单写浅或漏填对比字段）：
+   - `eff`: `"13 周不设绝对发量门槛，看 4 项因果链核对清单：(1) SC 给药维持 >90% PRLR 持续受体占有率；(2) 干净安全/耐受性；(3) 客观生发指标相对安慰剂方向性分离；(4) 毛干粗细/色素沉着/毛囊生物学改善（原话：\"...\"）。是否扣除安慰剂具体量化值未说明"`
+   - `frame`: `"压低 13 周绝对数值门槛预期，强调评估暴露量→受体占有率→早期生发信号的因果链，而非直接对比口服竞品 6 个月绝对发量（原话：\"...\"）"`
+   - `chg`: `"不变"`，`toneWhy`: `"维持买入与 $16，首次看到全文补全三档情景与 4 项清单"`，`diffStatus`: `"补充细化"`，`diffNote`: `"对比 9/8 仅见 MarketBeat 摘要（旧峰值 22 亿）：本次全文确认总峰值上修至 $3.2B（PHL 2.3B/65%+内异症 0.9B/60%），并新增牛/熊拆分及 13 周 4 项核对清单"`"""
+
+
 def extract_desk_proposal_items(
     tk,
     t_doc,
@@ -1508,10 +1541,13 @@ def extract_desk_proposal_items(
     call_gemini_fn,
     bj_today,
     extra_note="",
+    deadline=None,
 ):
     """
-    融合研究台 V2 20 条严谨无损铁律与增量对比（Delta-First）引擎，
-    从投研文献或会议逐字稿中提炼结构化待审核提案 (items, summary)。
+    三步买方研究员流水线（3-Pass Pipeline）：
+    Pass 1: 无损逐页买方阅读笔记（不喂旧库、零 JSON 负担，拉满数字与清单召回率）；
+    Pass 2: 对照黄金范例与现有研究台底稿做 Delta 差异映射 + V2 结构化落库；
+    Pass 3: 独立买方质检官复核补漏与去套话修复。
     """
     existing_brief = _build_desk_existing_brief(tk, t_doc, bj_today)
     cat_titles = [
@@ -1531,8 +1567,52 @@ def extract_desk_proposal_items(
     doc_url = pdf_link or raw_link or ""
     excerpt = str(source_text or summary or "")[:34000]
     note_block = f"【补充场景说明】：{extra_note}\n" if extra_note else ""
+    co_name = existing_brief.get("name") or tk
 
-    prompt = f"""你是《生科标的研究台 V2》的首席生物科技投研结构化引擎。请严格遵循研究台 V2 的 20 条严谨无损铁律与【Delta 增量对比优先原则】，把下面关于 {tk}（{existing_brief.get('name') or tk}）的文献拆解为可写入各模块的独立 `items` 数组。
+    # -------------------- Pass 1: 无损逐页买方阅读笔记 --------------------
+    reading_memo = ""
+    pass1_prompt = f"""你是一位顶级的生物科技买方（Buy-side）资深研究员。现在请你专心精读下面这份关于 {tk}（{co_name}）的英文/双语原始文献，生成一份**绝对无损、高密度的买方阅读笔记**（先不考虑研究台 JSON 格式，只管把原文每一页的硬核干货一滴不漏地摘出来）。
+
+⚠️ 逐页精读必须拆透以下 6 大板块（每条务必标注【第 X 页】，关键数字/结论括号附 1 句核心英文原话，原文没写的写「原文未写明」绝不脑补）：
+1. 【评级、目标价与三档情景估值拆解】：
+   - 评级、目标价与变动方向（若原文写 `Price Target: NA` 或无目标价，必须明确写「无目标价(NA)」，**严禁抄录文末 `VALUATION METHODOLOGY / IMPORTANT DISCLOSURES` 的通用行业模板**）；
+   - **必须完整写出牛/基/熊三档每股估值（$）以及每一档对应的分适应症峰值销售、年份、风险调整口径与成功概率 PoS 拆解**。
+2. 【即将到来的临床/监管读出：核对清单、指标全表与定调】：
+   - 逐项列出所有读出时间窗、读出前核对清单（例如 PK 暴露量、受体占有率 RO 百分比阈值如 >90%、安全性/耐受性、相对安慰剂方向性分离、毛干粗细/色素沉着/毛囊干细胞微环境与祖细胞生物学信号等）；
+   - 逐项抄录**全部临床评价指标英文缩写全表**（如 `TAHC, TAHW, TAHD, PRO, repigmentation` 等）、样本量、剂量组（mg/频次）、评估周数、门槛数值及 1 句核心英文原话；
+   - 写明原文如何定调（压低还是抬高预期、看暴露量→受体占有率→早期信号的因果链还是对比竞品）。
+3. 【新队列、人群分层与时间表变化】：
+   - 男性与女性队列、不同适应症必须**严格分开写**（如新开始入组的开放标签女性队列剂量 300mg / 1200mg、入组进度、数据时间窗或 TBD 等）；
+   - 时间表相比常规预期有无提前、推迟或不确定性。
+4. 【季度实数财务、现金跑道与卖方模型修正】：
+   - Q3/最新季度现金与有价证券、R&D 费用（及同比 %）、SG&A（及同比 %）、净亏损、跑道指引（如 `H2:28`）；
+   - 卖方对 FY26/27/28 EPS、OpEx 或收入预测的具体上修/下修数字（旧值→新值）。
+5. 【竞品数据、机制验证、商业化与 KOL 论据】：
+   - 提到的竞品分子、临床机制验证证据（如内异症痛经/非经期盆腔痛减少同时保留性激素水平等具体结果）、定价/市场规模/痛点/商业化路径（如自费/DTC）或医生反馈。
+6. 【页码索引与跳过的法律披露页】：
+   - 按页总结哪些页已提取核心事实，哪些页是纯封面或文末 `Important Disclosures / Analyst Certification / FINRA / 通用估值免责模板` 应跳过。
+
+【标的】：{tk}（{co_name}）
+【文献名称】：{fname}
+【口径分类】：{role_label}
+{note_block}【前置摘要】：{summary}
+【逐页净化原文】：
+{excerpt}"""
+
+    try:
+        raw1, _ = _call_analyst_gemini(call_gemini_fn, api_keys, pass1_prompt, expect_json=False)
+        if raw1 and len(str(raw1).strip()) >= 80:
+            reading_memo = str(raw1).strip()[:18000]
+    except Exception as e1:
+        print(f"[WARN] Pass 1 reading memo skipped for {tk} ({fname}): {e1}")
+
+    doc_input_label = "Pass 1 买方无损阅读笔记" if reading_memo else "逐页净化原文"
+    doc_input_body = reading_memo if reading_memo else excerpt
+
+    # -------------------- Pass 2: 黄金范例引导 + Delta 差异映射落库 --------------------
+    pass2_prompt = f"""你是《生科标的研究台 V2》的首席生物科技投研结构化引擎。请严格遵循研究台 V2 的 20 条严谨无损铁律与【Delta 增量对比优先原则】，把下面关于 {tk}（{co_name}）的【{doc_input_label}】与【现有研究台数据】交叉比对后，拆解为可写入各模块的独立 `items` 数组。
+
+{_GOLD_FEW_SHOT}
 
 ⚠️ 一、格式硬约束（违反会导致前端无法渲染）：
 1. **每条 item 只能对应 1 个模块**，`target` 必须是合法白名单之一，**严禁用 `|` 拼接多个模块，也严禁在 `fields` 里嵌套模块数组**。
@@ -1542,13 +1622,13 @@ def extract_desk_proposal_items(
 1. **增量对比优先（Delta-First，绝对禁止复读旧闻充数）**：
    - 先逐条比对下方【现有研究台数据】（特别是 `banks` 和 `expect.views` 中同一机构之前的旧报告！）。
    - 如果旧报告已录过某些基准数字（如旧峰值销售、旧半衰期、旧 13w/26w 预期），**严禁把旧数字当作新发现再建一遍**；必须明确对比并写出本篇**到底新增、修改或推翻了什么**！
-2. **卖方研报 5 大必抓高信号支柱**（凡原文出现则必须无损拆透）：
+2. **卖方研报 5 大必抓高信号支柱**（凡笔记/原文出现则必须无损拆透）：
    - **支柱 ① `banks`（投行评级与估值全拆解）**：
-     - 字段：`date` (`YYYY-MM-DD`), `firm`（简短标准机构名，与既往 `banks` 一致，如 `TD Cowen` / `BTIG`）, `action`（仅限 `催化剂观察/首次覆盖/上调评级/下调评级/重申/上调目标价/下调目标价/停止覆盖`）, `rating`, `ptOld`（纯数字）, `ptNew`（纯数字，**若原文写 Price Target: NA 或无目标价则必须省略，绝不编造**）, `bullV`（纯数字）, `bearV`（纯数字）, `analyst`, `pos`（各适应症成功概率）, `peak`（峰值销售总额与分拆）, `peakBasis`（年份、是否风险调整、渗透率/定价等口径）, `method`（如 `rNPV / SOTP`；**严禁抄写文末 `VALUATION METHODOLOGY AND RISKS / IMPORTANT DISCLOSURES` 的通用免责模板！如无标的专属估值说明则省略 `method`**）, `thesis`（优先写本次增量核心变化，禁止公关套话）, `assumptions`（必须完整列出**牛/基/熊三档估值各自对应的分适应症峰值销售与 PoS 拆解**，以及 Q3 R&D/SG&A/现金/跑道与 FY26-28 EPS 模型修正）, `basisSrc`（`"研报全文 YYYY-MM-DD"`）, `url` (`"{doc_url}"`)。
+     - 字段：`date` (`YYYY-MM-DD`), `firm`（简短标准机构名，与既往 `banks` 一致，如 `TD Cowen` / `BTIG`）, `action`（仅限 `催化剂观察/首次覆盖/上调评级/下调评级/重申/上调目标价/下调目标价/停止覆盖`）, `rating`, `ptOld`（纯数字）, `ptNew`（纯数字，**若原文写 Price Target: NA 或无目标价则必须省略，绝不编造**）, `bullV`（纯数字）, `bearV`（纯数字）, `analyst`, `pos`（各适应症成功概率）, `peak`（峰值销售总额与分拆）, `peakBasis`（年份、是否风险调整、三档情景分适应症峰值与 PoS 等口径）, `method`（如 `rNPV / SOTP`；**严禁抄写文末 `VALUATION METHODOLOGY AND RISKS / IMPORTANT DISCLOSURES` 的通用免责模板！无目标价或无专属方法时省略 `method`**）, `thesis`（优先写本次增量核心变化，禁止公关套话）, `assumptions`（必须完整列出**牛/基/熊三档估值各自对应的分适应症峰值销售与 PoS 拆解**，以及 Q3 R&D/SG&A/现金/跑道与 FY26-28 EPS 模型修正）, `basisSrc`（`"研报全文 YYYY-MM-DD"`）, `url` (`"{doc_url}"`)。
    - **支柱 ② `expect.views`（预期来源，一家一次一行）与 `expect.reads`（仅补明确数字门槛）**：
      - `cat` 必须严格选用现有 `expect.reads` 或关键读出催化剂名之一：`{json.dumps(cat_titles[:10], ensure_ascii=False)}`；对不上具体读出的独立洞见改写 `expect.insights`。
      - `side` 填 `"{side_hint}"`；`src` 投行填简短机构名（与 `banks.firm` 一致），公司填场合名。
-     - `eff`：**禁止草率填「未说明」**！凡原文给出多点读出核对清单（如受试者暴露量/PRLR 受体占有率 >90%/方向性分离/毛干粗细与毛囊生物学）、评价指标清单（如 `TAHC, TAHW, TAHD, PRO and repigmentation`）或具体门槛，**必须逐条无损写入 `eff` 并用括号附 1 句核心英文原话**；仅对原文确未交代的统计细节标注「未写明是否扣除安慰剂」等。
+     - `eff`：**禁止草率填「未说明」**！凡给出多点读出核对清单（如受试者暴露量/PRLR 受体占有率 >90%/方向性分离/毛干粗细与毛囊生物学）、评价指标清单（如 `TAHC, TAHW, TAHD, PRO and repigmentation`）或具体门槛，**必须逐条无损写入 `eff` 并用括号附 1 句核心英文原话**；仅对确未交代的统计细节标注「未写明是否扣除安慰剂」等。
      - `frame`：写明对方如何定调（如压低 13 周绝对发量预期、强调暴露量→RO→早期信号因果链，附简短英文原话）。
      - `args` / `safety` / `focus`：写清支撑论点、剂量/安全性期望与焦点问题。
      - **必填演进字段**：`tone`（`极度乐观/乐观/中性/谨慎/悲观`）、`chg`（`上调/不变/下调/首次`）、`toneWhy`（措辞或动作依据）、`diffStatus`（`始终如一/补充细化/口径变化/首次披露`）、`diffNote`（逐项对比同机构过往视图：哪些维持不变、哪些是本篇新披露或修改）、`full`（`"是"`）、`url` (`"{doc_url}"`)。
@@ -1571,9 +1651,9 @@ def extract_desk_proposal_items(
 
 三、返回格式（只返回一个合法 JSON 对象）：
 {{
-  "summary": "2-3句概括本篇相对研究台现有底稿的真正增量变化与核心数字；末尾另起一段写【未写入页码与原因】及【现有已覆盖而未重复写入的旧事实】",
+  "summary": "参照黄金范例三段式总结：核心增量 + 需要审核人注意：(1)... + 未写入页码与原因/现有已覆盖旧事实",
   "items": [
-    {{"action": "add", "target": "banks", "reason": "第 1-2 页评级与三档估值/PoS 拆解", "fields": {{"date": "2026-11-12", "firm": "示例投行", "action": "重申", "rating": "Buy", "ptNew": 16, "bullV": 19, "bearV": 4, "pos": "...", "peak": "...", "assumptions": "..."}}}},
+    {{"action": "add", "target": "banks", "reason": "第 1-2 页评级与三档估值/PoS 拆解", "fields": {{"date": "2026-11-12", "firm": "示例投行", "action": "重申", "rating": "Buy", "ptNew": 16, "bullV": 19, "bearV": 4, "pos": "...", "peak": "...", "peakBasis": "...", "assumptions": "..."}}}},
     {{"action": "add", "target": "expect.views", "reason": "第 3 页 13 周读出核对清单与定调", "fields": {{"cat": "...", "side": "{side_hint}", "src": "...", "date": "2026-11-12", "eff": "...", "frame": "...", "args": "...", "chg": "...", "tone": "...", "toneWhy": "...", "diffStatus": "...", "diffNote": "..."}}}},
     {{"action": "add", "target": "sources", "reason": "自动归档双语对照文献", "fields": {{"title": "{fname}", "url": "{doc_url}"}}}}
   ]
@@ -1585,26 +1665,74 @@ def extract_desk_proposal_items(
 【文献名称】：{fname}
 【口径分类】：{role_label}
 {note_block}【核心摘要】：{summary}
-【逐页净化原文】：
-{excerpt}"""
+【{doc_input_label}】：
+{doc_input_body}"""
 
     try:
-        raw, _ = call_gemini_fn(api_keys, prompt, expect_json=True, deep_thinking=True)
-        if not raw:
+        raw2, _ = _call_analyst_gemini(call_gemini_fn, api_keys, pass2_prompt, expect_json=True)
+        if not raw2:
             return [], ""
-        parsed = _parse_json_safe(raw)
-        raw_items = parsed.get("items") or parsed.get("proposals") or []
-        items = normalize_proposal_items(
-            raw_items,
+        parsed2 = _parse_json_safe(raw2)
+        raw_items2 = parsed2.get("items") or parsed2.get("proposals") or []
+        pass2_items = normalize_proposal_items(
+            raw_items2,
             default_date=bj_today,
             default_src=fname,
             default_url=doc_url,
         )
-        prop_summary = str(parsed.get("summary") or "").strip()
-        return items, prop_summary
-    except Exception as e:
-        print(f"[WARN] extract_desk_proposal_items failed for {tk} ({fname}): {e}")
+        pass2_summary = str(parsed2.get("summary") or "").strip()
+        if not pass2_items:
+            return [], ""
+    except Exception as e2:
+        print(f"[WARN] Pass 2 extraction failed for {tk} ({fname}): {e2}")
         return [], ""
+
+    # -------------------- Pass 3: 独立买方质检官复核补漏 --------------------
+    if (deadline is None or (deadline - time.time()) >= 35) and reading_memo:
+        core_brief_slice = {
+            k: existing_brief[k]
+            for k in ("symbol", "name", "banks", "expect.views", "expect.reads", "catalysts", "pipeline", "finance.quarters")
+            if k in existing_brief
+        }
+        pass2_payload = {"summary": pass2_summary, "items": pass2_items}
+        pass3_prompt = f"""你是《生科标的研究台 V2》的独立买方质检官（QC Auditor）。下面有三份材料：① Pass 1 无损买方阅读笔记（原文实锤）；② Pass 2 生成的结构化提案草稿 JSON；③ 研究台现有核心底稿。
+请你以最苛刻的标准逐条核查草稿 JSON，直接输出**修补并完善后的最终 JSON 对象** `{{"summary":"...","items":[...]}}`。
+
+⚠️ 必须逐项检查并直接修复以下 6 项高频毛病：
+1. **漏损硬数字**：Pass 1 笔记里记到的牛/基/熊三档估值与分适应症峰值/PoS、Q3 R&D/现金/跑道/FY EPS 模型修正、新女性或男性队列剂量与入组进展，草稿 JSON 有无漏掉或写浅？如有，立刻无损补进对应 `banks.assumptions` / `banks.peakBasis` / `expect.views` / `expect.insights` / `pipeline` / `warn`！
+2. **`eff` 偷懒检查**：Pass 1 明确有读出核对清单（如 >90% RO、安全性、方向性分离、毛干与毛囊生物学）或评价指标全名（如 `TAHC, TAHW, TAHD, PRO, repigmentation`），草稿的 `expect.views.eff` 有无草率填成「未说明」或过度浓缩？如有，立刻全部无损补回并附 1 句英文原话！
+3. **复读旧闻与演进对比**：草稿有无把【现有核心底稿】同一投行旧研报早已录过的数字当作新发现重复新建？`expect.views` 是否完整填写了 `chg`、`toneWhy`、`diffStatus`、`diffNote`（写清相对上次报告变了什么）？如有缺漏，立刻补全并更新 `summary` 中的「需要审核人注意」清单！
+4. **防免责模板污染**：若该机构无目标价（NA）而无 `ptNew`，草稿是否在 `banks.method` 错抄了通用估值模板（如 DCF/EV/EBITDA/P/E 等）？如有，必须删除 `method`！
+5. **去套话与格式红线**：删除「业绩平稳」「同类最佳潜力」「验证 AI 平台重要里程碑」等空洞套话；确保每条 `reason` 标明页码，每条 `target` 仅为单个白名单模块（严禁 `|`），保留且仅保留 1 条 `sources` 卡（`title`: `"{fname}"`, `url`: `"{doc_url}"`）。
+6. 只返回修复后的最终合法 JSON 对象 `{{"summary":"...","items":[...]}}`。
+
+【Pass 1 无损买方阅读笔记】：
+{reading_memo[:16000]}
+
+【研究台现有核心底稿】：
+{json.dumps(core_brief_slice, ensure_ascii=False, separators=(",", ":"))}
+
+【Pass 2 草稿 JSON（待审核修补）】：
+{json.dumps(pass2_payload, ensure_ascii=False, separators=(",", ":"))}"""
+
+        try:
+            raw3, _ = _call_analyst_gemini(call_gemini_fn, api_keys, pass3_prompt, expect_json=True)
+            if raw3:
+                parsed3 = _parse_json_safe(raw3)
+                raw_items3 = parsed3.get("items") or parsed3.get("proposals") or []
+                audited_items = normalize_proposal_items(
+                    raw_items3,
+                    default_date=bj_today,
+                    default_src=fname,
+                    default_url=doc_url,
+                )
+                audited_summary = str(parsed3.get("summary") or "").strip()
+                if audited_items:
+                    return audited_items, (audited_summary or pass2_summary)
+        except Exception as e3:
+            print(f"[WARN] Pass 3 QC audit skipped/fallback to Pass 2 for {tk} ({fname}): {e3}")
+
+    return pass2_items, pass2_summary
 
 
 def sync_vault_doc_to_desk(
@@ -1655,11 +1783,11 @@ def sync_vault_doc_to_desk(
             t_doc["alerts"] = alerts[:80]
             patch_doc("tickers", tk, t_doc, timeout=timeout)
 
-    if deadline and deadline - time.time() < 25:
+    if deadline and deadline - time.time() < 50:
         print(f"[INFO] Deferring vault proposal extraction for {tk} ({fname}) to next self-heal pass.")
         return False
 
-    # 2. 按 V2 完整 20 条铁律与 Delta 增量引擎拆解待审核提案
+    # 2. 按 V2 三步买方流水线拆解待审核提案
     try:
         items, prop_summary = extract_desk_proposal_items(
             tk=tk,
@@ -1673,6 +1801,7 @@ def sync_vault_doc_to_desk(
             api_keys=api_keys,
             call_gemini_fn=call_gemini_fn,
             bj_today=bj_today,
+            deadline=deadline,
         )
         if not items:
             return False
