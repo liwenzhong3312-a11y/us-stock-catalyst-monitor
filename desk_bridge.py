@@ -34,6 +34,7 @@ SPREADSHEET_ID = os.environ.get(
 _TOKEN_CACHE = {"token": "", "exp": 0.0}
 _TICKER_CACHE = {"ts": 0.0, "docs": {}, "comp_map": {}}
 _BENCH_CACHE = {"ts": 0.0, "docs": {}}
+_RADAR_CACHE = {"ts": 0.0, "doc": None}
 _IR_HB_DATE = ""
 
 
@@ -534,7 +535,7 @@ def _normalize_insight_topic(text):
 
 VALID_PROPOSAL_TARGETS = {
     "expect.views", "expect.reads", "expect.insights",
-    "banks", "catalysts", "competitors", "compLog", "warn", "sources",
+    "banks", "catalysts", "competitors", "compLog", "warn", "sources", "bench",
     "insiders", "inst.holders", "inst.overhang", "pipeline",
     "finance", "finance.quarters", "finance.raises", "finance.debt",
     "valuation", "management.people", "management.flags", "patent.items",
@@ -687,8 +688,18 @@ def _sanitize_finance_quarter_fields(f, default_url=""):
 
 
 def _sanitize_read_fields(f):
-    allowed = {"cat", "short", "co", "sell", "meet", "beat", "miss", "implied", "note", "bName", "bWk", "bLo", "bHi", "bEnd", "bGrp"}
+    allowed = {"cat", "short", "co", "sell", "meet", "beat", "miss", "implied", "note", "actual", "result", "bName", "bWk", "bLo", "bHi", "bEnd", "bGrp"}
     out = {k: v for k, v in (f or {}).items() if k in allowed and v not in (None, "")}
+    res = str(out.get("result") or "").strip()
+    if res:
+        if any(k in res for k in ("超预期", "Beat", "BEAT")):
+            out["result"] = "超预期"
+        elif any(k in res for k in ("不及", "Miss", "MISS", "低于")):
+            out["result"] = "不及"
+        elif any(k in res for k in ("符合", "Meet", "MEET")):
+            out["result"] = "符合"
+        else:
+            out.pop("result", None)
     for nk in ("bWk", "bLo", "bHi"):
         if nk in out:
             n = _to_opt_number(out[nk])
@@ -696,6 +707,53 @@ def _sanitize_read_fields(f):
                 out[nk] = n
             else:
                 out.pop(nk, None)
+    return out
+
+
+def _sanitize_catalyst_update_fields(f):
+    allowed = {"status", "outcome", "grade", "date", "label", "timeNote", "confirmed", "atUtc", "timePlan", "metrics", "short"}
+    out = {}
+    for k, v in (f or {}).items():
+        if k not in allowed or v is None:
+            continue
+        if v == "" and k not in ("atUtc",):
+            continue
+        out[k] = v
+    st = str(out.get("status") or "").strip()
+    if st:
+        if st in ("待发生", "已发生", "推迟", "取消"):
+            out["status"] = st
+        elif any(k in st for k in ("发生", "读出", "完成", "获批", "已")):
+            out["status"] = "已发生"
+        else:
+            out.pop("status", None)
+    gr = str(out.get("grade") or "").strip()
+    if gr:
+        if gr in ("好", "中", "坏"):
+            out["grade"] = gr
+        elif any(k in gr for k in ("超预期", "积极", "正面", "良")):
+            out["grade"] = "好"
+        elif any(k in gr for k in ("不及", "差", "失败", "负面")):
+            out["grade"] = "坏"
+        else:
+            out["grade"] = "中"
+    return out
+
+
+def _sanitize_bench_fields(f, default_url=""):
+    allowed = {"grp", "drug", "kind", "mech", "trial", "pop", "endpoint", "wk", "net", "netHi", "basis", "safety", "comp", "note", "url"}
+    out = {k: v for k, v in (f or {}).items() if k in allowed and v not in (None, "")}
+    if not out.get("drug"):
+        return {}
+    for nk in ("wk", "net", "netHi"):
+        if nk in out:
+            n = _to_opt_number(out[nk])
+            if n is not None:
+                out[nk] = n
+            else:
+                out.pop(nk, None)
+    if default_url and not out.get("url"):
+        out["url"] = default_url
     return out
 
 
@@ -961,11 +1019,17 @@ def normalize_proposal_items(raw_items, default_date="", default_src="", default
                 _add_source(fields.get("title"), fields.get("url"), reason or "自动归档文献来源")
             elif target == "catalysts":
                 if action == "update" and has_idx:
-                    out.append(_mk(target, reason or "官方公告更新催化剂排期", fields))
+                    clean_f = _sanitize_catalyst_update_fields(fields)
+                    if clean_f:
+                        out.append(_mk(target, reason or "官方公告更新/收口催化剂", clean_f))
                 else:
                     clean_f = _sanitize_catalyst_fields(fields, default_date)
                     if clean_f.get("title"):
                         out.append(_mk(target, reason or "披露新催化剂/时间窗", clean_f))
+            elif target == "bench":
+                clean_f = _sanitize_bench_fields(fields, default_url)
+                if clean_f:
+                    out.append(_mk(target, reason or "新增临床基准对照行", clean_f))
             elif target == "warn":
                 clean_f = _sanitize_warn_fields(fields, default_date, default_url)
                 if clean_f.get("title"):
@@ -1083,6 +1147,111 @@ def _build_sec_redflag_items(ev, ev_date, title_cn, body_cn):
     return out
 
 
+_READOUT_RESULT_RE = re.compile(
+    r"(?i)\b(?:"
+    r"interim\s+(?:clinical\s+)?(?:data|results|analysis)|"
+    r"top[\s-]?line\s+(?:data|results)|"
+    r"positive\s+(?:clinical\s+)?(?:data|results)|"
+    r"met\s+(?:the\s+)?primary\s+endpoint|achieved\s+(?:statistical|meaningful|greater|significant)|"
+    r"demonstrated\s+(?:statistically|meaningful|greater|significant|robust|potent)|"
+    r"(?:fda|ec)\s+(?:approv(?:e|es|ed|al)|grants?\s+(?:full\s+|accelerated\s+)?approval|issues?\s+complete\s+response|crl|accept(?:s|ed|ance)?\s+(?:snda|nda|bla))|"
+    r"chmp\s+(?:positive|adopts?\s+positive\s+opinion)|"
+    r"phase\s*[123i]+(?:/[123i]+)?\s+(?:trial\s+)?(?:interim\s+|top[\s-]?line\s+)?results|"
+    r"reports?\s+(?:first|second|third|fourth|q[1-4]|full[\s-]?year).*?(?:financial|operating)\s+results"
+    r")\b"
+)
+_SCHEDULE_ONLY_RE = re.compile(
+    r"(?i)\b(?:"
+    r"to\s+present|will\s+present|to\s+report\s+.*?results|will\s+report|"
+    r"schedules?\s+(?:conference|webcast|investor)|to\s+host\s+.*?(?:call|webcast|conference)|"
+    r"announces?\s+date\s+for|upcoming\s+(?:conference|webcast|presentation)|abstracts?\s+accepted"
+    r")\b"
+)
+
+
+def _is_actual_readout_or_decision(ev, facts):
+    """区分实际已落地公布的临床数据/监管决定/财报结果，与纯粹的未来参会/电话会日程预告。"""
+    title_en = str((ev or {}).get("title") or "")
+    body_en = str((ev or {}).get("body_en") or "")[:3000]
+    title_cn = str((facts or {}).get("title_cn") or "")
+    category = str((facts or {}).get("category") or "")
+    combined_title = f"{title_en} {title_cn}"
+
+    if _SCHEDULE_ONLY_RE.search(title_en) and not _READOUT_RESULT_RE.search(title_en):
+        return False
+    if category == "事项预告" and not _READOUT_RESULT_RE.search(title_en):
+        return False
+    if _READOUT_RESULT_RE.search(title_en) or _READOUT_RESULT_RE.search(body_en[:1200]):
+        return True
+    if any(k in title_cn for k in ("公布", "临床数据", "顶线", "中期结果", "获批", "批准", "完整回复函", "正面意见")) and not any(k in title_cn for k in ("预告", "将于", "日程", "将公布", "壁报入选")):
+        return True
+    if any(k in category for k in ("临床数据", "监管与上市", "经营业绩")) and re.search(r"\d+(?:\.\d+)?\s*(?:%|mg|周|week|月|month)", str((facts or {}).get("body_cn") or "")):
+        return True
+    return False
+
+
+def _supersede_hollow_ir_proposals(tk, new_prop_id, ev, facts, timeout=8):
+    """完整官方新闻稿生成提案后，自动将 90 分钟内同标的空壳 IR/简讯提案标为 dismissed。"""
+    try:
+        src = str((ev or {}).get("source") or "")
+        body_len = max(len(str((facts or {}).get("body_cn") or "")), len(str((ev or {}).get("body_en") or "")))
+        if not (ev or {}).get("has_substantive_body") or body_len < 350:
+            return 0
+        if "IR 邮件" in src and body_len < 1500:
+            return 0
+        all_props = list_collection("proposals", timeout=timeout)
+        now_utc = datetime.datetime.now(datetime.timezone.utc)
+        now_iso = now_utc.isoformat()
+        dismissed = 0
+        for pid, pdoc in all_props.items():
+            if pid == new_prop_id:
+                continue
+            if str(pdoc.get("sym") or "").upper() != tk:
+                continue
+            if pdoc.get("status") != "pending":
+                continue
+            c_raw = str(pdoc.get("createdAt") or "").strip()
+            if not c_raw:
+                continue
+            try:
+                c_dt = datetime.datetime.fromisoformat(c_raw.replace("Z", "+00:00"))
+                if c_dt.tzinfo is None:
+                    c_dt = c_dt.replace(tzinfo=datetime.timezone.utc)
+                diff_sec = abs((now_utc - c_dt).total_seconds())
+                if diff_sec > 5400:
+                    continue
+            except Exception:
+                continue
+            old_src = str(pdoc.get("source") or "")
+            old_note = str(pdoc.get("note") or "")
+            old_items = pdoc.get("items") or []
+            old_blob = json.dumps(old_items, ensure_ascii=False)
+            is_hollow = (
+                ("IR" in old_src or "官网" in old_src)
+                and len(old_items) <= 2
+                and (
+                    "仅提及初步" in old_blob
+                    or "未披露" in old_blob
+                    or "空壳" in old_blob
+                    or len(old_blob) < 600
+                )
+            )
+            if not is_hollow:
+                continue
+            upd = dict(pdoc)
+            upd["status"] = "dismissed"
+            upd["doneAt"] = now_iso
+            upd["applied"] = 0
+            upd["note"] = f"已被完整官方稿提案 {new_prop_id} 自动取代（原：{old_note[:60]}）"
+            patch_doc("proposals", pid, upd, timeout=timeout)
+            dismissed += 1
+            print(f"[INFO] Superseded hollow IR proposal {pid} with {new_prop_id} for {tk}")
+        return dismissed
+    except Exception as se:
+        print(f"[WARN] Hollow proposal supersede skipped for {tk}: {se}")
+        return 0
+
+
 def _auto_link_catalyst_from_official_event(tk, t_doc, ev, facts, call_gemini_fn, api_key):
     """
     官方临床/会议/监管公告到达后，自动比对研究台现有未发生自持催化剂：
@@ -1104,6 +1273,9 @@ def _auto_link_catalyst_from_official_event(tk, t_doc, ev, facts, call_gemini_fn
                 "protected": bool(c.get("by") == "本人" or "★" in str(c.get("title", ""))),
             })
     if not pending_cats:
+        return False, []
+    if _is_actual_readout_or_decision(ev, facts):
+        # 实际读出/决策落地交由读出收口提案闭环处理，避免把既有节点再改成未来排期
         return False, []
 
     ev_date = ev.get("published_at").strftime("%Y-%m-%d") if hasattr(ev.get("published_at"), "strftime") else _today_bj()
@@ -1202,21 +1374,62 @@ def _auto_link_catalyst_from_official_event(tk, t_doc, ev, facts, call_gemini_fn
 
 
 def _create_event_proposal(tk, t_doc, ev, facts, deep_text, call_gemini_fn, api_key, timeout=8, preset_items=None):
-    cat_titles = [c.get("title") for c in (t_doc.get("catalysts") or []) if c.get("title")]
+    all_cats = t_doc.get("catalysts") or []
+    cat_titles = [c.get("title") for c in all_cats if c.get("title")]
+    pending_cats = [
+        {
+            "index": idx,
+            "title": c.get("title", ""),
+            "short": c.get("short", ""),
+            "date": c.get("date", ""),
+            "type": c.get("type", ""),
+            "status": c.get("status", "待发生"),
+        }
+        for idx, c in enumerate(all_cats)
+        if c.get("status") not in ("已发生", "取消")
+    ]
+    all_reads = ((t_doc.get("expect") or {}).get("reads")) or []
+    pending_reads = [
+        {
+            "index": idx,
+            "cat": r.get("cat", ""),
+            "short": r.get("short", ""),
+            "beat": str(r.get("beat") or "")[:160],
+            "meet": str(r.get("meet") or "")[:160],
+            "miss": str(r.get("miss") or "")[:160],
+        }
+        for idx, r in enumerate(all_reads)
+        if not r.get("result")
+    ]
+    is_readout = _is_actual_readout_or_decision(ev, facts)
     url = str(ev.get("url") or "").strip()
     ev_date = ev.get("published_at").strftime("%Y-%m-%d") if hasattr(ev.get("published_at"), "strftime") else _today_bj()
+    mm_dd = f"{int(ev_date[5:7])}/{int(ev_date[8:10])}" if re.match(r"^\d{4}-\d{2}-\d{2}$", ev_date) else ev_date
     items = list(preset_items or [])
     if call_gemini_fn and api_key:
+        closure_guide = ""
+        if is_readout and (pending_cats or pending_reads):
+            closure_guide = f"""
+3. 【强制·读出收口闭环】：本次公告疑似是「已发生的临床读出/监管决定/财报落地」。请严格对照下方未收口列表，若本次内容直接兑现/读出了其中某条节点：
+   - 必须输出一条 `action="update", target="catalysts", index=<序号>`：填入 `"status":"已发生"`、`"grade":"好"|"中"|"坏"`、以及 `"outcome"`（完整保留剂量、样本量、周数、百分比、对照组对比、安全性与 `（公司公告 {mm_dd}）` 出处）；
+   - 若上方未收口读出预期列表中有对应 `cat` 一致的条目，**必须同步输出一条 `action="update", target="expect.reads", index=<序号>`**：对照 `beat/meet/miss` 标尺严谨判定 `"result":"超预期"|"符合"|"不及"` 并填入完整 `"actual"` 实测结果；
+   - 若本次公告披露了可进入基准对照库的关键疗效数字，可补充一条 `action="add", target="bench"`（`drug/trial/pop/endpoint/wk/net/basis/safety/comp`）。
+
+【尚未收口的催化剂列表 (catalysts)】：
+{json.dumps(pending_cats[:10], ensure_ascii=False)}
+
+【尚未收口的读出预期标尺 (expect.reads)】：
+{json.dumps(pending_reads[:6], ensure_ascii=False)}"""
         prompt = f"""请严格按照《生科标的研究台 genSpec》规范，将下面 {tk} 刚刚发布的官方动态抽取为 JSON 格式的「待审核提案 items」。
 ⚠️ 铁律：
-1. 严格保留数字、剂量、时间点、样本量、对照组、金额、股数、价格与括号出处（如 `（公司8-K {ev_date[5:].replace('-','/')}）`），绝不编造！
-2. 每条 item 的 `target` 只能取单个合法模块名之一：`"warn"`、`"insiders"`、`"expect.insights"`、`"catalysts"`，**严禁使用 `|` 拼接多个模块**！
-   - 风险预警写 `target="warn"`；内部人 Form 4 写 `target="insiders"`；重要洞见写 `target="expect.insights"`（必填 `topic/claim/evidence/sowhat`）；全新独立催化剂（现有名称：{json.dumps(cat_titles[:6], ensure_ascii=False)}，勿重复新建同名项）写 `target="catalysts"`（若含具体钟点，同步换算 UTC 填入 `fields.atUtc` 与 `fields.timePlan`）。
-3. 返回格式：{{"items":[{{"action":"add","target":"expect.insights","reason":"一句话依据","fields":{{...}}}}]}}。若无实质条目返回 {{"items":[]}}。
+1. 严格保留数字、剂量、时间点、样本量、对照组、金额、股数、价格与括号出处（如 `（公司公告 {mm_dd}）`），绝不编造！
+2. 每条 item 的 `target` 只能取单个合法模块名之一：`"warn"`、`"insiders"`、`"expect.insights"`、`"catalysts"`、`"expect.reads"`、`"bench"`，**严禁使用 `|` 拼接多个模块**！
+   - 风险预警写 `target="warn"`；内部人 Form 4 写 `target="insiders"`；重要洞见写 `target="expect.insights"`（必填 `topic/claim/evidence/sowhat`）；全新独立催化剂（现有名称：{json.dumps(cat_titles[:6], ensure_ascii=False)}，勿重复新建同名项）写 `action="add", target="catalysts"`（若含具体钟点，同步换算 UTC 填入 `fields.atUtc` 与 `fields.timePlan`）。{closure_guide}
+4. 返回格式：{{"items":[{{"action":"update","target":"catalysts","index":0,"reason":"一句话依据","fields":{{...}}}}]}}。若无实质条目返回 {{"items":[]}}。
 
 【来源】：{ev.get('source','')} | 日期：{ev_date} | 链接：{url}
 【标题】：{facts.get('title_cn','')} ({ev.get('title','')})
-【精译内容】：{str(facts.get('body_cn',''))[:5000]}
+【精译内容】：{str(facts.get('body_cn',''))[:5500]}
 【深度解读】：{str(deep_text or '')[:2000]}"""
         try:
             raw, _ = call_gemini_fn(api_key, prompt, expect_json=True)
@@ -1242,9 +1455,10 @@ def _create_event_proposal(tk, t_doc, ev, facts, deep_text, call_gemini_fn, api_
             "source": f"哨兵实时捕获 · {ev.get('source','')}",
             "note": f"自动提取自 {facts.get('title_cn','')[:50]}",
             "createdAt": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-            "items": items[:10],
+            "items": items[:12],
         }
         patch_doc("proposals", prop_id, prop_doc, timeout=timeout)
+        _supersede_hollow_ir_proposals(tk, prop_id, ev, facts, timeout=timeout)
     except Exception as we:
         print(f"[WARN] Event proposal Firestore write failed for {tk}: {we}")
 
@@ -2208,3 +2422,164 @@ def record_ir_heartbeat(tickers, timeout=6):
         return updated
     except Exception:
         return 0
+
+
+def get_catalyst_radars(force=False, timeout=6):
+    """带 10 分钟 TTL 缓存读取 Firestore macro/catalyst_radars；异常时安全返回空结构。"""
+    now = time.time()
+    if not force and _RADAR_CACHE["doc"] is not None and now - _RADAR_CACHE["ts"] < 600:
+        return _RADAR_CACHE["doc"]
+    if not is_enabled():
+        return {"themes": []}
+    try:
+        doc = get_doc("macro", "catalyst_radars", timeout=timeout) or {"themes": []}
+        if not isinstance(doc.get("themes"), list):
+            doc["themes"] = []
+        _RADAR_CACHE["doc"] = doc
+        _RADAR_CACHE["ts"] = now
+        return doc
+    except Exception as e:
+        print(f"[WARN] Failed to load catalyst_radars: {e}")
+        return _RADAR_CACHE["doc"] or {"themes": []}
+
+
+def get_ticker_context(sym, timeout=6):
+    """获取受影响持仓标的的实测基线、判定标尺与竞品映射规则，供同靶点对比分析使用。"""
+    if not is_enabled():
+        return {}
+    try:
+        tk = str(sym or "").upper().strip()
+        docs, _ = _refresh_caches(timeout=timeout)
+        t_doc = docs.get(tk) or get_doc("tickers", tk, timeout=timeout)
+        if not t_doc:
+            return {}
+        return {
+            "sym": tk,
+            "name": t_doc.get("name", ""),
+            "nameZh": t_doc.get("nameZh", ""),
+            "pipeline": (t_doc.get("pipeline") or [])[:5],
+            "reads": ((t_doc.get("expect") or {}).get("reads") or [])[:5],
+            "competitors": (t_doc.get("competitors") or [])[:12],
+            "bench": (t_doc.get("bench") or [])[:8],
+            "catalysts": [c for c in (t_doc.get("catalysts") or []) if c.get("status") != "取消"][:8],
+        }
+    except Exception:
+        return {}
+
+
+def sync_competitor_radar_hit(theme, comp, ev, facts, comp_analysis, timeout=8):
+    """
+    同靶点竞品事件命中雷达后：
+    1. 向受影响持仓的 tickers/{sym}.alerts 与 tickers/{sym}.compLog 去重追加对比条目；
+    2. 向 macro/catalyst_radars.themes[i].events 去重追加结构化横向对比记录。
+    """
+    if not is_enabled():
+        return False
+    bj_today = _today_bj()
+    pub_dt = (ev or {}).get("published_at")
+    ev_date = pub_dt.strftime("%Y-%m-%d") if hasattr(pub_dt, "strftime") else bj_today
+    url = str((ev or {}).get("url") or "").strip()
+    comp_tk = str((comp or {}).get("ticker") or (ev or {}).get("stock", {}).get("ticker") or "").upper().strip()
+    comp_co = str((comp or {}).get("company") or "").strip()
+    asset_name = str((comp or {}).get("asset") or comp_tk or comp_co).strip()
+    title_cn = str((comp_analysis or {}).get("title_cn") or (facts or {}).get("title_cn") or (ev or {}).get("title") or "").strip()
+    summary_cn = str((comp_analysis or {}).get("summary_cn") or "").strip()
+    verdict = str((comp_analysis or {}).get("verdict") or "").strip()
+    comparison_md = str((comp_analysis or {}).get("comparison_md") or "").strip()
+    impact_raw = str((comp_analysis or {}).get("impact") or "中性").strip()
+    if "利多" in impact_raw:
+        impact_std = "利多本标的"
+    elif "利空" in impact_raw:
+        impact_std = "利空本标的"
+    else:
+        impact_std = "中性"
+
+    theme_id = str((theme or {}).get("id") or "")
+    theme_name = str((theme or {}).get("name") or "")
+    holdings = [str(s).upper().strip() for s in ((theme or {}).get("holdings") or []) if str(s).strip()]
+    docs, _ = _refresh_caches(timeout=4)
+
+    # 1. 更新受影响持仓标的 alerts 与 compLog
+    for h_sym in holdings:
+        if h_sym not in docs:
+            continue
+        # 若事件本身就是该持仓自己发的，避免把自己标成竞品告警
+        if comp_tk and h_sym == comp_tk:
+            continue
+        try:
+            t_doc = get_doc("tickers", h_sym, timeout=timeout) or docs[h_sym]
+            changed = False
+            alerts = list(t_doc.get("alerts") or [])
+            al_title = f"[雷达 {theme_name[:12]} · {comp_tk or asset_name[:12]}] {title_cn[:80]}"
+            if not _is_dup_item(alerts, url, al_title):
+                alerts.insert(0, {
+                    "date": bj_today,
+                    "kind": "竞品",
+                    "level": "高",
+                    "read": "no",
+                    "title": al_title,
+                    "detail": f"【{impact_std}】{verdict or summary_cn[:260]}",
+                    "url": url,
+                })
+                t_doc["alerts"] = alerts[:80]
+                changed = True
+
+            comp_log = list(t_doc.get("compLog") or [])
+            change_txt = f"【{impact_std}】{title_cn}：{verdict or summary_cn[:220]}"
+            if comparison_md:
+                change_txt += f"\n对照要点：{re.sub(r'\\s+', ' ', comparison_md)[:320]}"
+            if not _is_dup_item(comp_log, url, change_txt, title_keys=("change",)):
+                comp_log.insert(0, {
+                    "date": ev_date,
+                    "asset": asset_name[:80],
+                    "etype": "竞品进展",
+                    "change": change_txt[:650],
+                    "impact": impact_std,
+                    "url": url,
+                })
+                t_doc["compLog"] = comp_log[:60]
+                changed = True
+
+            if changed:
+                patch_doc("tickers", h_sym, t_doc, timeout=timeout)
+                _TICKER_CACHE["docs"][h_sym] = t_doc
+        except Exception as he:
+            print(f"[WARN] Radar ticker sync failed for {h_sym}: {he}")
+
+    # 2. 更新 macro/catalyst_radars 中的赛道雷达事件流
+    try:
+        radar_doc = get_doc("macro", "catalyst_radars", timeout=timeout) or {"themes": []}
+        themes = list(radar_doc.get("themes") or [])
+        updated_radar = False
+        for th in themes:
+            if th.get("id") != theme_id:
+                continue
+            evs = list(th.get("events") or [])
+            ev_id = str((ev or {}).get("id") or hashlib.sha1(f"{comp_tk}_{title_cn}_{url}".encode("utf-8")).hexdigest()[:12])
+            if _is_dup_item(evs, url, title_cn):
+                break
+            evs.insert(0, {
+                "id": ev_id,
+                "date": ev_date,
+                "ticker": comp_tk,
+                "company": comp_co,
+                "asset": asset_name,
+                "title": title_cn[:140],
+                "impact": impact_std,
+                "verdict": verdict[:320],
+                "comparison": (comparison_md or summary_cn)[:900],
+                "url": url,
+                "affectedHoldings": holdings,
+            })
+            th["events"] = evs[:20]
+            updated_radar = True
+            break
+        if updated_radar:
+            radar_doc["updatedAt"] = bj_today
+            radar_doc["themes"] = themes
+            patch_doc("macro", "catalyst_radars", radar_doc, timeout=timeout)
+            _RADAR_CACHE["doc"] = radar_doc
+            _RADAR_CACHE["ts"] = time.time()
+    except Exception as re_err:
+        print(f"[WARN] Radar doc update failed for theme {theme_id}: {re_err}")
+    return True
