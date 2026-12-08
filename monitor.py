@@ -1365,8 +1365,12 @@ def _is_comp_conference_or_earnings(tk, title, desc_or_body):
     return bool(_COMP_EARNINGS_CONF_RE.search(f"{title} {str(desc_or_body or '')[:1200]}"))
 
 
+_LAST_UNLISTED_RADAR_TS = 0.0
+_LAST_DIRECT_FEED_ITEMS = []
+
+
 def _collect_radar_watch_entries(portfolio, radar_doc):
-    """汇总启用中且带美股代码的竞品监听项（含受影响主题）。"""
+    """汇总启用中的竞品监听项：美股上市走 Ticker RSS/SEC，未上市及非美股走 Google News + 行业 RSS。"""
     port_tks = {str(s.get("ticker") or "").upper().strip() for s in (portfolio or []) if s.get("ticker")}
     external_entries = []
     internal_entries = []
@@ -1376,22 +1380,37 @@ def _collect_radar_watch_entries(portfolio, radar_doc):
                 continue
             tk = str(comp.get("ticker") or "").upper().strip()
             kws = [str(k).strip() for k in (comp.get("keywords") or []) if str(k).strip()]
-            if not tk or not kws:
+            if not kws:
                 continue
-            rec = {"ticker": tk, "theme": th, "comp": comp, "keywords": kws}
-            if tk in port_tks:
-                internal_entries.append(rec)
+            is_us_listed = bool(tk) and ("." not in tk) and tk.replace("-", "").isalnum()
+            if is_us_listed and tk in port_tks:
+                internal_entries.append({"ticker": tk, "mode": "internal", "theme": th, "comp": comp, "keywords": kws})
+            elif is_us_listed:
+                external_entries.append({"ticker": tk, "mode": "us_ticker", "theme": th, "comp": comp, "keywords": kws})
             else:
-                external_entries.append(rec)
+                co_label = tk or str(comp.get("company") or comp.get("asset") or "UNLISTED").split("（")[0].strip()
+                sq = str(comp.get("searchQuery") or "").strip()
+                if not sq:
+                    sq = " OR ".join(f'"{k}"' for k in kws[:3])
+                external_entries.append({
+                    "ticker": co_label,
+                    "mode": "news_search",
+                    "search_query": sq,
+                    "theme": th,
+                    "comp": comp,
+                    "keywords": kws,
+                })
     return external_entries, internal_entries
 
 
-def fetch_external_competitor_radar_events(portfolio, processed_ids, cik_map=None, max_age_hours=24, radar_doc=None):
+def fetch_external_competitor_radar_events(portfolio, processed_ids, cik_map=None, max_age_hours=24, radar_doc=None, force_unlisted=False):
     """
     同靶点外部竞品 7×24 云端雷达：
-    仅按研究台 macro/catalyst_radars 中 enabled=true 的外部竞品（如 ALNY/IONS/WVE/CAPR/SNDX/KURA）抓取 RSS（及 8-K），
-    严格按靶点/药物关键词在正文拉取前预过滤，100% 拒绝无关营收/日常杂讯，绝不污染 Sheet Portfolio。
+    1. 美股上市外部竞品（如 ALNY/IONS/WVE/CAPR/SNDX/KURA）并发抓取 Yahoo RSS + SEC 8-K；
+    2. 未上市与非美股竞品（如 Pelage PP405、Cosmo Breezula、和其瑞 HMI-115、Servier sevasemten 等）每 15 分钟通过 Google News RSS 巡检；
+    严格按靶点/药物关键词在正文拉取前预过滤，绝不污染 Sheet Portfolio。
     """
+    global _LAST_UNLISTED_RADAR_TS
     if radar_doc is None:
         try:
             import desk_bridge
@@ -1403,8 +1422,11 @@ def fetch_external_competitor_radar_events(portfolio, processed_ids, cik_map=Non
     if not ext_entries:
         return []
 
+    us_entries = [e for e in ext_entries if e.get("mode") == "us_ticker"]
+    news_entries = [e for e in ext_entries if e.get("mode") == "news_search"]
+
     by_tk = {}
-    for ent in ext_entries:
+    for ent in us_entries:
         by_tk.setdefault(ent["ticker"], []).append(ent)
 
     now_utc = datetime.datetime.now(datetime.timezone.utc)
@@ -1535,14 +1557,145 @@ def fetch_external_competitor_radar_events(portfolio, processed_ids, cik_map=Non
                 print(f"[WARN] Competitor radar SEC skipped for {tk}: {se}")
         return out
 
-    with ThreadPoolExecutor(max_workers=5) as pool:
-        futs = [pool.submit(_scan_one_ticker, tk, ents) for tk, ents in by_tk.items()]
-        for fut in as_completed(futs):
+    if by_tk:
+        with ThreadPoolExecutor(max_workers=5) as pool:
+            futs = [pool.submit(_scan_one_ticker, tk, ents) for tk, ents in by_tk.items()]
+            for fut in as_completed(futs):
+                try:
+                    hits.extend(fut.result() or [])
+                except Exception:
+                    pass
+
+    # 未上市与非美股竞品：每 15 分钟通过 Google News RSS 主动巡检
+    now_epoch = time.time()
+    if news_entries and (force_unlisted or now_epoch - _LAST_UNLISTED_RADAR_TS >= 900):
+        _LAST_UNLISTED_RADAR_TS = now_epoch
+        for idx, ent in enumerate(news_entries):
+            if idx > 0:
+                time.sleep(1.2)
+            sq = ent.get("search_query") or ""
+            if not sq:
+                continue
+            q_url = f"https://news.google.com/rss/search?q={urllib.parse.quote(sq + ' when:7d')}&hl=en-US&gl=US&ceid=US:en"
             try:
-                hits.extend(fut.result() or [])
-            except Exception:
-                pass
+                req = urllib.request.Request(
+                    q_url,
+                    headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"},
+                )
+                with urllib.request.urlopen(req, timeout=12) as resp:
+                    xml_bytes = resp.read()
+                root = ET.fromstring(xml_bytes)
+                channel = root.find("channel")
+                if channel is None:
+                    continue
+                for item in channel.findall("item")[:10]:
+                    title = (item.findtext("title") or "").strip()
+                    link = (item.findtext("link") or "").strip()
+                    guid = (item.findtext("guid") or link or title).strip()
+                    pub_date = (item.findtext("pubDate") or "").strip()
+                    source_tag = (item.findtext("source") or "Google News").strip()
+                    desc = clean_boilerplate_text(html_to_text(item.findtext("description") or ""))
+                    if pub_date:
+                        try:
+                            dt = parsedate_to_datetime(pub_date)
+                            if dt.tzinfo is None:
+                                dt = dt.replace(tzinfo=datetime.timezone.utc)
+                            if (now_utc - dt).total_seconds() / 3600.0 > max(max_age_hours, 48):
+                                continue
+                        except Exception:
+                            dt = now_utc
+                    else:
+                        dt = now_utc
+
+                    pre_blob = f"{title} {desc}"
+                    if not match_radar_keywords(pre_blob, ent["keywords"]):
+                        continue
+                    co_tag = re.sub(r"[^A-Za-z0-9]+", "", str(ent["ticker"])).upper()[:12] or "UNLISTED"
+                    short_hash = hashlib.sha1(f"{co_tag}_{guid}".encode("utf-8")).hexdigest()[:16]
+                    ev_id = f"RADAR_NEWS_{co_tag}_{short_hash}"
+                    if processed_ids is not None and ev_id in processed_ids:
+                        continue
+                    full_text = fetch_webpage_plain_text(link, is_sec=False, max_chars=20000)
+                    body_en = full_text if len(full_text) > len(desc) else f"{title}\n\n{desc}"
+                    if len(body_en.strip()) < 40:
+                        continue
+                    comp = ent["comp"]
+                    hits.append({
+                        "id": ev_id,
+                        "event_type": "competitor_radar",
+                        "is_official": False,
+                        "has_substantive_body": len(body_en) >= 120,
+                        "stock": {"ticker": ent["ticker"], "company": comp.get("company", ent["ticker"])},
+                        "source": f"同靶点未上市/海外竞品动态 ({source_tag} / {comp.get('asset', ent['ticker']).split('（')[0]})",
+                        "published_at": dt,
+                        "title": title,
+                        "body_en": body_en,
+                        "url": link,
+                        "_radar_matches": [ent],
+                    })
+            except Exception as ne:
+                print(f"[WARN] Unlisted competitor news radar skipped for {ent.get('ticker')}: {ne}")
+
     return hits
+
+
+def match_industry_items_to_radars(industry_events, portfolio, processed_ids, radar_doc=None):
+    """把 5 大行业官方 RSS 刚抓到的单篇报道与全部 enabled=true 外部竞品交叉匹配，命中即实时映射追踪。"""
+    if radar_doc is None:
+        try:
+            import desk_bridge
+            radar_doc = desk_bridge.get_catalyst_radars(timeout=5)
+        except Exception:
+            radar_doc = {"themes": []}
+    ext_entries, _ = _collect_radar_watch_entries(portfolio, radar_doc)
+    if not ext_entries:
+        return []
+
+    candidates = list(_LAST_DIRECT_FEED_ITEMS)
+    for ev in (industry_events or []):
+        if ev.get("event_type") != "industry_digest":
+            continue
+        feed_nm = str(ev.get("source") or "行业媒体").replace("生科行业媒体：", "").replace(" Official RSS", "")
+        for blk in str(ev.get("body_en") or "").split("• Title: "):
+            if not blk.strip():
+                continue
+            lines = [ln.strip() for ln in blk.strip().splitlines() if ln.strip()]
+            t_line = lines[0] if lines else ""
+            s_line = next((ln[8:].strip() for ln in lines if ln.startswith("Summary:")), "")
+            u_line = next((ln[4:].strip() for ln in lines if ln.startswith("URL:")), "")
+            if t_line and not any(c.get("title") == t_line and c.get("url") == u_line for c in candidates):
+                candidates.append({"feed": feed_nm, "title": t_line, "desc": s_line, "url": u_line, "dt": ev.get("published_at")})
+
+    out = []
+    seen_ids = set()
+    for art in candidates:
+        blob = f"{art.get('title', '')} {art.get('desc', '')}"
+        matched = [e for e in ext_entries if match_radar_keywords(blob, e["keywords"])]
+        if not matched:
+            continue
+        short_hash = hashlib.sha1(f"IND_{art.get('url') or art.get('title')}".encode("utf-8")).hexdigest()[:16]
+        ev_id = f"RADAR_IND_{short_hash}"
+        if ev_id in seen_ids or (processed_ids is not None and ev_id in processed_ids):
+            continue
+        seen_ids.add(ev_id)
+        link = art.get("url") or ""
+        full_text = fetch_webpage_plain_text(link, is_sec=False, max_chars=22000) if link else ""
+        body_en = full_text if len(full_text) > len(art.get("desc") or "") else f"{art.get('title', '')}\n\n{art.get('desc', '')}"
+        ent0 = matched[0]
+        out.append({
+            "id": ev_id,
+            "event_type": "competitor_radar",
+            "is_official": False,
+            "has_substantive_body": len(body_en) >= 120,
+            "stock": {"ticker": ent0["ticker"], "company": ent0["comp"].get("company", ent0["ticker"])},
+            "source": f"行业权威 RSS 命中竞品 ({art.get('feed', 'RSS')} / {ent0['comp'].get('asset', ent0['ticker']).split('（')[0]})",
+            "published_at": art.get("dt") or datetime.datetime.now(datetime.timezone.utc),
+            "title": art.get("title") or "",
+            "body_en": body_en,
+            "url": link,
+            "_radar_matches": matched,
+        })
+    return out
 
 
 def process_competitor_radar_event(ev, theme, comp, config, access_token, processed_ids, processed_titles=None, is_cross_holding=False):
@@ -1704,6 +1857,8 @@ def fetch_biocentury_rss_events(portfolio, processed_ids, max_age_hours=28):
     1. 若单篇文章命中持仓标的（代码/公司名/管线药名），实时抓全文生成个股催化剂事件；
     2. 每日汇总过去 24~28 小时内的行业深度报道，各自自动生成 1 期全量【行业速览】。
     """
+    global _LAST_DIRECT_FEED_ITEMS
+    _LAST_DIRECT_FEED_ITEMS = []
     events = []
     direct_feeds = [
         {
@@ -1807,6 +1962,13 @@ def fetch_biocentury_rss_events(portfolio, processed_ids, max_age_hours=28):
                             }
                         )
                 else:
+                    _LAST_DIRECT_FEED_ITEMS.append({
+                        "feed": feed["name"],
+                        "title": title,
+                        "desc": desc,
+                        "url": link,
+                        "dt": dt or now_utc,
+                    })
                     digest_lines.append(f"• Title: {title}\n  Summary: {desc}\n  URL: {link}")
                     if link:
                         digest_html_links.append(f'<a href="{link}">{html.escape(title)}</a>')
@@ -3188,7 +3350,8 @@ def main(duration_minutes=0):
                                 cik_map=cik_map if (sched["is_sec_open_window"] or sched["is_high_freq_window"]) else None,
                                 max_age_hours=24,
                             )
-                            for rev in radar_evs:
+                            ind_radar_evs = match_industry_items_to_radars(bc_ev, portfolio, processed_ids)
+                            for rev in radar_evs + ind_radar_evs:
                                 if rev["id"] not in processed_ids:
                                     for ent in (rev.get("_radar_matches") or []):
                                         process_competitor_radar_event(
