@@ -1349,6 +1349,22 @@ def match_radar_keywords(text, keywords):
     return False
 
 
+_COMP_EARNINGS_CONF_RE = re.compile(
+    r"(?i)\b(?:"
+    r"financial\s+(?:and\s+operating\s+)?results|earnings|quarter\s+results|full[\s-]?year\s+results|form\s+10-[qk]|"
+    r"to\s+present\s+at|participate\s+in.*conference|investor\s+(?:conference|webcast|day)|fireside\s+chat|j\.?p\.?\s*morgan|jefferies|td\s+cowen|barclays|piper|goldman"
+    r")\b"
+)
+_MEGA_PHARMA_EXCLUDE_CONF = {"RHHBY", "BAYRY", "MRK", "PFE", "LLY", "NVO", "AZN", "SNY", "JNJ"}
+
+
+def _is_comp_conference_or_earnings(tk, title, desc_or_body):
+    """纯聚焦生物医药竞品的官方财报与投资者会议，同样纳入同靶点时间轴一视同仁跟踪。"""
+    if str(tk or "").upper() in _MEGA_PHARMA_EXCLUDE_CONF:
+        return False
+    return bool(_COMP_EARNINGS_CONF_RE.search(f"{title} {str(desc_or_body or '')[:1200]}"))
+
+
 def _collect_radar_watch_entries(portfolio, radar_doc):
     """汇总启用中且带美股代码的竞品监听项（含受影响主题）。"""
     port_tks = {str(s.get("ticker") or "").upper().strip() for s in (portfolio or []) if s.get("ticker")}
@@ -1428,6 +1444,9 @@ def fetch_external_competitor_radar_events(portfolio, processed_ids, cik_map=Non
 
                     pre_blob = f"{title} {desc}"
                     matched_entries = [e for e in entries if match_radar_keywords(pre_blob, e["keywords"])]
+                    is_comp_cal = _is_comp_conference_or_earnings(tk, title, desc)
+                    if not matched_entries and is_comp_cal:
+                        matched_entries = entries[:1]
                     if not matched_entries:
                         continue
 
@@ -1495,6 +1514,8 @@ def fetch_external_competitor_radar_events(portfolio, processed_ids, cik_map=Non
                     if not ex_txt:
                         continue
                     matched_entries = [e for e in entries if match_radar_keywords(f"{ex_h} {ex_txt[:4000]}", e["keywords"])]
+                    if not matched_entries and _is_comp_conference_or_earnings(tk, ex_h, ex_txt[:1500]):
+                        matched_entries = entries[:1]
                     if not matched_entries:
                         continue
                     out.append({
@@ -1571,9 +1592,10 @@ def process_competitor_radar_event(ev, theme, comp, config, access_token, proces
 {str(ev.get('body_en') or '')[:9000]}
 
 ⚠️ 严格要求：
-1. 若消息与本赛道/靶点实质研发或商业竞争完全无关（仅偶遇词汇），设 `"relevant": false`。
+1. 若消息是既无本赛道药物/靶点实质进展、也非该公司财报/年报或投资者大会日程的无关杂讯（如产品促销、人事法律套话），设 `"relevant": false`。
 2. 保留全部具体数字、剂量、周数、样本量、p 值、对照组、安全性指标（ALT/SAE），未披露写“原文未披露”，严禁编造或使用“买入/卖出/加仓/止损”等敏感词。
-3. 必须返回合法 JSON：
+3. 若消息预告了具体的未来投资者会议、财报电话会或临床读出日期，填写 `"upcoming_event": {{"date":"YYYY-MM-DD","type":"投资者会议"|"财报"|"临床数据"|"监管","title":"简洁中文事件名","label":"原日期与时段说明"}}`；否则设为 `null`。
+4. 必须返回合法 JSON：
 {{
   "relevant": true,
   "title_cn": "精准中文标题",
@@ -1581,7 +1603,8 @@ def process_competitor_radar_event(ev, theme, comp, config, access_token, proces
   "impact": "利多本标的" | "利空本标的" | "中性",
   "verdict": "1-2句直白核心判断（说明对比结果与是否触发上述预设映射规则哪一支）",
   "comparison_md": "分条列出「竞品 vs 我方」逐指标横向对比（疗效数字 / 样本与口径 / 给药频次 / 安全性）",
-  "key_takeaway": "接下来对持仓标的的观察重点"
+  "key_takeaway": "接下来对持仓标的的观察重点",
+  "upcoming_event": null
 }}"""
 
     parsed = None

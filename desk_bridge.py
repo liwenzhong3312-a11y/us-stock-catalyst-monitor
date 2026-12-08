@@ -479,6 +479,11 @@ def sync_event_to_desk(ev, facts, deep_text="", call_gemini_fn=None, api_key="",
             if cat_warns:
                 extra_warn_items.extend(cat_warns)
 
+        # (c.6) 官方临床读出 / 监管决定 / 财报结果落地 -> 高置信自动将对应催化剂标为「已发生」并填入结果，无需人工填表收口
+        if is_official and call_gemini_fn and api_key:
+            if _auto_close_catalyst_on_official_readout(tk, t_doc, ev, facts, deep_text, call_gemini_fn, api_key):
+                changed = True
+
         if changed:
             patch_doc("tickers", tk, t_doc, timeout=timeout)
             _TICKER_CACHE["docs"][tk] = t_doc
@@ -1250,6 +1255,116 @@ def _supersede_hollow_ir_proposals(tk, new_prop_id, ev, facts, timeout=8):
     except Exception as se:
         print(f"[WARN] Hollow proposal supersede skipped for {tk}: {se}")
         return 0
+
+
+def _auto_close_catalyst_on_official_readout(tk, t_doc, ev, facts, deep_text, call_gemini_fn, api_key):
+    """
+    官方临床读出、监管决定或财报正式发布后，自动判定是否唯一对应既有待发生自持催化剂：
+    若高置信命中（不含 by='本人' 或 ★），直接将 status 改为「已发生」、填入实测 outcome/grade 并清理过期倒计时，
+    同时同步 expect.reads 实测字段，免去人工再点收口填表。
+    """
+    try:
+        sec_mode = str((ev or {}).get("sec_mode") or "")
+        is_readout = _is_actual_readout_or_decision(ev, facts) or sec_mode == "10q_10k"
+        if not is_readout:
+            return False
+        cats = t_doc.get("catalysts") or []
+        pending = []
+        for idx, c in enumerate(cats):
+            if c.get("owner") == "competitor" or c.get("status") in ("已发生", "取消"):
+                continue
+            if c.get("by") == "本人" or "★" in str(c.get("title", "")):
+                continue
+            pending.append({
+                "index": idx,
+                "title": c.get("title", ""),
+                "short": c.get("short", ""),
+                "type": c.get("type", ""),
+                "date": c.get("date", ""),
+            })
+        if not pending:
+            return False
+
+        ev_date = ev.get("published_at").strftime("%Y-%m-%d") if hasattr(ev.get("published_at"), "strftime") else _today_bj()
+        mm_dd = f"{int(ev_date[5:7])}/{int(ev_date[8:10])}" if re.match(r"^\d{4}-\d{2}-\d{2}$", ev_date) else ev_date
+        reads = ((t_doc.get("expect") or {}).get("reads")) or []
+        read_hints = [
+            {"cat": r.get("cat", ""), "beat": str(r.get("beat") or "")[:120], "meet": str(r.get("meet") or "")[:120], "miss": str(r.get("miss") or "")[:120]}
+            for r in reads if not r.get("result")
+        ]
+
+        prompt = f"""你是生物医药研究台的自动归档收口引擎。{tk} 刚刚发布了一篇正式公告（非日程预告），请判断是否直接落地并完成了下方某一条既有待发生催化剂。
+
+【既有待发生自持催化剂】：
+{json.dumps(pending[:10], ensure_ascii=False)}
+
+【待判定预期标尺 (expect.reads)】：
+{json.dumps(read_hints[:6], ensure_ascii=False)}
+
+【最新正式公告】（日期 {ev_date}，来源 {ev.get('source','')}）：
+标题：{facts.get('title_cn','')} ({ev.get('title','')})
+内容：{str(facts.get('body_cn') or ev.get('body_en') or '')[:5500]}
+解读：{str(deep_text or '')[:1200]}
+
+⚠️ 规则：
+1. 仅当这篇公告**明确兑现了**上述某条特定催化剂的最终读出/监管决定/季报年报业绩（高置信确定）时，才填写 `"confidence":"high"` 与 `"matched_index"`；若只是部分推进、早期小更新或不确定，务必设 `"confidence":"low"` 且 `"matched_index":null`。
+2. `"outcome"` 保留关键数字、剂量、周数、样本量、对照组、金额与 `（来源 {mm_dd}）` 出处。
+3. 严格返回 JSON：`{{"matched_index": null, "confidence": "high"|"low", "grade": "好"|"中"|"坏"|"", "read_result": "超预期"|"符合"|"不及"|"", "outcome": ""}}`。"""
+
+        raw, _ = call_gemini_fn(api_key, prompt, expect_json=True)
+        if not raw:
+            return False
+        parsed = _parse_json_safe(raw)
+        if parsed.get("confidence") != "high":
+            return False
+        m_idx = parsed.get("matched_index")
+        if not isinstance(m_idx, int) or isinstance(m_idx, bool) or m_idx < 0 or m_idx >= len(cats):
+            return False
+        cat = cats[m_idx]
+        if cat.get("by") == "本人" or "★" in str(cat.get("title", "")) or cat.get("status") == "已发生":
+            return False
+
+        clean_upd = _sanitize_catalyst_update_fields({
+            "status": "已发生",
+            "grade": parsed.get("grade") or "",
+            "outcome": str(parsed.get("outcome") or facts.get("body_cn") or facts.get("title_cn") or "")[:900],
+            "atUtc": "",
+        })
+        cat.update({k: v for k, v in clean_upd.items() if k != "atUtc"})
+        cat.pop("atUtc", None)
+        cat.pop("timePlan", None)
+
+        # 同步 expect.reads（仅当未本人填过时）
+        for r in reads:
+            if r.get("cat") == cat.get("title") and r.get("by") != "本人":
+                r_clean = _sanitize_read_fields({
+                    "result": parsed.get("read_result") or "",
+                    "actual": clean_upd.get("outcome") or "",
+                })
+                if r_clean.get("actual") and not r.get("actual"):
+                    r["actual"] = r_clean["actual"]
+                if r_clean.get("result") and not r.get("result"):
+                    r["result"] = r_clean["result"]
+
+        # 写入一条轻提醒告知已自动关闭，不再留任何手动按钮
+        alerts = list(t_doc.get("alerts") or [])
+        al_tit = f"[已自动归档收口] {cat.get('short') or cat.get('title','')[:40]}"
+        if not _is_dup_item(alerts, str(ev.get("url") or ""), al_tit):
+            alerts.insert(0, {
+                "date": _today_bj(),
+                "kind": "公告",
+                "level": "中",
+                "read": "no",
+                "title": al_tit[:110],
+                "detail": f"云端已自动将催化剂标记为「已发生」并填入实测摘要：{str(cat.get('outcome') or '')[:220]}",
+                "url": str(ev.get("url") or ""),
+            })
+            t_doc["alerts"] = alerts[:80]
+        print(f"[INFO] Auto-closed catalyst [{tk}] #{m_idx} '{cat.get('title','')[:32]}' ({cat.get('grade','-')})")
+        return True
+    except Exception as ace:
+        print(f"[WARN] Auto close catalyst skipped for {tk}: {ace}")
+        return False
 
 
 def _auto_link_catalyst_from_official_event(tk, t_doc, ev, facts, call_gemini_fn, api_key):
@@ -2572,6 +2687,24 @@ def sync_competitor_radar_hit(theme, comp, ev, facts, comp_analysis, timeout=8):
                 "affectedHoldings": holdings,
             })
             th["events"] = evs[:20]
+
+            # 若识别到竞品未来会议/财报/读出事件，同步写入对应 watchCompetitors[].upcomingEvents 供时间轴下轨一视同仁展示
+            up_ev = (comp_analysis or {}).get("upcoming_event")
+            if isinstance(up_ev, dict) and re.match(r"^\d{4}-\d{2}-\d{2}$", str(up_ev.get("date") or "").strip()) and str(up_ev.get("title") or "").strip():
+                for cp in (th.get("watchCompetitors") or []):
+                    if (comp_tk and str(cp.get("ticker") or "").upper() == comp_tk) or (asset_name and str(cp.get("asset") or "") == asset_name):
+                        uplist = list(cp.get("upcomingEvents") or [])
+                        up_tit = str(up_ev["title"]).strip()[:120]
+                        if not any(u.get("date") == up_ev["date"] and _norm(u.get("title")) == _norm(up_tit) for u in uplist):
+                            uplist.insert(0, {
+                                "date": str(up_ev["date"]).strip(),
+                                "type": str(up_ev.get("type") or "临床数据")[:20],
+                                "title": up_tit,
+                                "label": str(up_ev.get("label") or up_ev["date"])[:60],
+                                "url": url,
+                            })
+                            cp["upcomingEvents"] = uplist[:12]
+                        break
             updated_radar = True
             break
         if updated_radar:
