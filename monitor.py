@@ -1370,7 +1370,7 @@ _LAST_DIRECT_FEED_ITEMS = []
 
 
 def _collect_radar_watch_entries(portfolio, radar_doc):
-    """汇总启用中的竞品监听项：美股上市走 Ticker RSS/SEC，未上市及非美股走 Google News + 行业 RSS。"""
+    """汇总启用中的竞品监听项：透传 officialNewsUrl 作为未上市/海外首选一手源。"""
     port_tks = {str(s.get("ticker") or "").upper().strip() for s in (portfolio or []) if s.get("ticker")}
     external_entries = []
     internal_entries = []
@@ -1382,11 +1382,12 @@ def _collect_radar_watch_entries(portfolio, radar_doc):
             kws = [str(k).strip() for k in (comp.get("keywords") or []) if str(k).strip()]
             if not kws:
                 continue
+            off_url = str(comp.get("officialNewsUrl") or "").strip()
             is_us_listed = bool(tk) and ("." not in tk) and tk.replace("-", "").isalnum()
             if is_us_listed and tk in port_tks:
-                internal_entries.append({"ticker": tk, "mode": "internal", "theme": th, "comp": comp, "keywords": kws})
+                internal_entries.append({"ticker": tk, "mode": "internal", "official_news_url": off_url, "theme": th, "comp": comp, "keywords": kws})
             elif is_us_listed:
-                external_entries.append({"ticker": tk, "mode": "us_ticker", "theme": th, "comp": comp, "keywords": kws})
+                external_entries.append({"ticker": tk, "mode": "us_ticker", "official_news_url": off_url, "theme": th, "comp": comp, "keywords": kws})
             else:
                 co_label = tk or str(comp.get("company") or comp.get("asset") or "UNLISTED").split("（")[0].strip()
                 sq = str(comp.get("searchQuery") or "").strip()
@@ -1395,12 +1396,118 @@ def _collect_radar_watch_entries(portfolio, radar_doc):
                 external_entries.append({
                     "ticker": co_label,
                     "mode": "news_search",
+                    "official_news_url": off_url,
                     "search_query": sq,
                     "theme": th,
                     "comp": comp,
                     "keywords": kws,
                 })
     return external_entries, internal_entries
+
+
+_RADAR_NAV_NOISE_PAT = re.compile(
+    r"^(home|about|about us|overview|company|pipeline|platform|science|careers?|contact|privacy|terms|cookie|login|sign\s*in|subscribe|learn\s*more|read\s*more|view\s*all|back\s*to|menu|search|skip\s*to|investor|publications?\s*&?\s*press|patent\s*and\s*publication|stock\s*information|financial\s*information|announcement\s*information|discover\s*all\s*the\s*news|go\s*to\s*the)",
+    re.I,
+)
+
+
+def _extract_official_newsroom_items(url, max_items=6):
+    """剥离导航页脚，从竞品官网 Newsroom 提取真实新闻标题与直连网址，兼容低版本 TLS。"""
+    if not url:
+        return []
+    import ssl, html as _html_mod
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        },
+    )
+    raw = ""
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            raw = resp.read(220000).decode("utf-8", "ignore")
+    except Exception as e:
+        if "DH_KEY_TOO_SMALL" in str(e) or "ssl" in str(e).lower():
+            try:
+                ctx = ssl.create_default_context()
+                ctx.set_ciphers("DEFAULT:@SECLEVEL=1")
+                with urllib.request.urlopen(req, timeout=10, context=ctx) as resp:
+                    raw = resp.read(220000).decode("utf-8", "ignore")
+            except Exception:
+                return []
+        else:
+            return []
+    if not raw:
+        return []
+    cleaned = re.sub(r"<(script|style|noscript|svg|nav|header|footer|aside)[^>]*>[\s\S]*?</\1>", " ", raw, flags=re.I)
+    items = []
+    seen = set()
+    for m in re.finditer(r'<a[^>]+href=["\']([^"\']+)["\'][^>]*>([\s\S]*?)</a>', cleaned, re.I):
+        href = _html_mod.unescape(m.group(1).strip())
+        if not href or href.startswith(("#", "mailto:", "tel:", "javascript:")):
+            continue
+        inner = re.sub(r"<[^>]+>", " ", m.group(2))
+        title = _html_mod.unescape(re.sub(r"\s+", " ", inner)).strip()
+        title = re.sub(r"\s+(?:MORE|Read more|Learn more)$", "", title, flags=re.I).strip()
+        if len(title) < 22 or len(title) > 220 or title.startswith("http") or _RADAR_NAV_NOISE_PAT.match(title):
+            continue
+        if re.search(r"cancer\.org|cancer\.net|cancerresearchuk|cookie|privacy|policy|gdpr|/about-us|/pipeline|/research-platform|/rnd/|/ir/", href + " " + title, re.I):
+            continue
+        is_news_href = bool(re.search(r"/(news|press|release|article|media|post|story|updates|202\d)/|news_view|view\.php|seq=", href, re.I))
+        if not is_news_href and len(re.findall(r"[A-Za-z0-9\u4e00-\u9fa5]+", title)) < 6:
+            continue
+        full_u = urllib.parse.urljoin(url, href)
+        k = re.sub(r"\W+", "", title.lower())[:40]
+        if k in seen:
+            continue
+        seen.add(k)
+        items.append({"title": title, "url": full_u})
+        if len(items) >= max_items:
+            break
+    return items
+
+
+def _scan_official_newsroom(ent, processed_ids, now_utc):
+    """第一优先级直连扫竞品官网 Newsroom，命中新公告生成 is_official=True 一手竞品事件。"""
+    off_url = ent.get("official_news_url") or ""
+    if not off_url:
+        return []
+    out = []
+    items = _extract_official_newsroom_items(off_url, max_items=6)
+    comp = ent.get("comp") or {}
+    co_tag = re.sub(r"[^A-Za-z0-9]+", "", str(ent.get("ticker") or comp.get("company") or "")).upper()[:12] or "OFF"
+    # 针对单管线核心未上市Biotech，官网凡含临床/监管动词也视为潜在重点；其它仅匹配严格关键词
+    is_focused_unlisted = any(x in off_url.lower() for x in ("pelagepharma", "hopemedinc"))
+    for it in items:
+        tit = it["title"]
+        link = it["url"]
+        matched = match_radar_keywords(tit, ent["keywords"]) or (
+            is_focused_unlisted and bool(re.search(r"\b(Phase|Trial|FDA|Dosed|Results?|Data|Study|AGA|Endometriosis|PRLR)\b", tit, re.I))
+        )
+        if not matched:
+            continue
+        short_hash = hashlib.sha1(f"{co_tag}_{link or tit}".encode("utf-8")).hexdigest()[:16]
+        ev_id = f"RADAR_OFF_{co_tag}_{short_hash}"
+        if processed_ids is not None and ev_id in processed_ids:
+            continue
+        body_en = fetch_webpage_plain_text(link, is_sec=False, max_chars=22000) or tit
+        if len(body_en.strip()) < 40:
+            body_en = tit
+        out.append({
+            "id": ev_id,
+            "event_type": "competitor_radar",
+            "is_official": True,
+            "has_substantive_body": len(body_en) >= 100,
+            "stock": {"ticker": ent["ticker"], "company": comp.get("company", ent["ticker"])},
+            "source": f"公司官网一手直连 ({comp.get('asset', ent['ticker']).split('（')[0]})",
+            "published_at": now_utc,
+            "title": tit,
+            "body_en": body_en,
+            "url": link,
+            "_radar_matches": [ent],
+        })
+    return out
 
 
 def fetch_external_competitor_radar_events(portfolio, processed_ids, cik_map=None, max_age_hours=24, radar_doc=None, force_unlisted=False):
@@ -1566,11 +1673,16 @@ def fetch_external_competitor_radar_events(portfolio, processed_ids, cik_map=Non
                 except Exception:
                     pass
 
-    # 未上市与非美股竞品：每 15 分钟通过 Google News RSS 主动巡检
+    # 未上市与非美股竞品：第一优先级公司官网 Newsroom 直连，再用 Google News RSS 兜底
     now_epoch = time.time()
     if news_entries and (force_unlisted or now_epoch - _LAST_UNLISTED_RADAR_TS >= 900):
         _LAST_UNLISTED_RADAR_TS = now_epoch
         for idx, ent in enumerate(news_entries):
+            if ent.get("official_news_url"):
+                try:
+                    hits.extend(_scan_official_newsroom(ent, processed_ids, now_utc))
+                except Exception as oe:
+                    print(f"[WARN] Official newsroom scan skipped for {ent.get('ticker')}: {oe}")
             if idx > 0:
                 time.sleep(1.2)
             sq = ent.get("search_query") or ""
