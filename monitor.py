@@ -3373,6 +3373,8 @@ def main(duration_minutes=0):
         last_rss_sec_check = 0
         last_media_rss_check = 0
         last_vault_check = 0
+        last_intraday_check = 0
+        recent_official_syms = set()
         bg_worker_lock = threading.Lock()
         bg_thread = None
 
@@ -3475,8 +3477,26 @@ def main(duration_minutes=0):
                     # 官方一手事件优先处理，防止第三方报道抢跑
                     collected_events.sort(key=lambda x: 0 if is_official_event(x) else 1)
                     for ev in collected_events:
+                        if is_official_event(ev) and ev.get("ticker"):
+                            recent_official_syms.add(str(ev["ticker"]).upper())
                         if ev["id"] not in processed_ids:
                             process_single_event(ev, config, access_token, vault_knowledge, processed_ids, processed_titles)
+
+                    if now_t - last_intraday_check >= 1800:
+                        last_intraday_check = now_t
+                        try:
+                            import intraday_sentinel
+                            intraday_sentinel.run_intraday_sentinel(
+                                portfolio,
+                                config,
+                                access_token,
+                                processed_ids,
+                                send_pushplus_fn=send_pushplus,
+                                append_log_fn=append_sheet_log,
+                                recent_official_syms=recent_official_syms,
+                            )
+                        except Exception as ise:
+                            print(f"[WARN] Intraday sentinel check skipped: {ise}")
 
                     try:
                         import desk_bridge
@@ -3535,6 +3555,22 @@ def main(duration_minutes=0):
                     process_competitor_radar_event(rev, ent["theme"], ent["comp"], config, access_token, processed_ids, processed_titles)
     except Exception as re_err:
         print(f"[WARN] Single-pass competitor radar skipped: {re_err}")
+
+    # 5. 盘中突发技术异动 & 期权大单哨兵（仅美东常规盘中触发）
+    try:
+        import intraday_sentinel
+        off_syms = {str(ev.get("ticker") or "").upper() for ev in all_events if is_official_event(ev)}
+        intraday_sentinel.run_intraday_sentinel(
+            portfolio,
+            config,
+            access_token,
+            processed_ids,
+            send_pushplus_fn=send_pushplus,
+            append_log_fn=append_sheet_log,
+            recent_official_syms=off_syms,
+        )
+    except Exception as is_err:
+        print(f"[WARN] Single-pass intraday sentinel skipped: {is_err}")
 
 
 if __name__ == "__main__":
