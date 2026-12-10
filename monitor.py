@@ -3529,6 +3529,19 @@ def main(duration_minutes=0):
                 print(f"[WARN] Periodic vault sync check error: {ve} {err_snippet}")
             except Exception as ve:
                 print(f"[WARN] Periodic vault sync check error: {ve}")
+            if time.time() < end_time - 240:
+                try:
+                    import stockanalysis_transcripts
+                    stockanalysis_transcripts.sync_stockanalysis_transcripts(
+                        access_token,
+                        config,
+                        portfolio,
+                        send_pushplus_fn=send_pushplus,
+                        deadline=end_time - 45,
+                        max_items=2,
+                    )
+                except Exception as sae:
+                    print(f"[WARN] StockAnalysis transcript check error: {sae}")
             if time.time() < end_time - 300:
                 try:
                     import webcast_pipeline

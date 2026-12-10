@@ -896,7 +896,7 @@ def finalize_transcript_to_vault_and_desk(
                 api_keys=api_keys,
                 call_gemini_fn=vault_sync.call_gemini_with_rotation,
                 bj_today=event_date or bj_time[:10],
-                extra_note="这是公司会议/炉边谈话/电话会逐字稿，严格遵守 Rule 16：默认全部算公司口径，主持分析师提问写进 focus，不单独记投行行。",
+                extra_note="这是公司会议/炉边谈话/电话会逐字稿，严格遵守 Rule 16：默认全部算公司口径，主持分析师提问写进 focus，不单独记投行行。此外请严格区分权益权重：若实录提到已对外授权、仅保留少数特许权使用费或低比例分成（如外部大药企合作管线或声明止步早期的项目），不要新增为主催化剂或高权重标尺，集中提炼本公司核心自研自持资产的催化排期与定量口径。",
             )
             if extracted_items:
                 items = extracted_items[:25]
@@ -1297,7 +1297,7 @@ def _discover_ir_webcasts_with_playwright(ir_url, extra_urls=None, max_wait=25):
     return dedup
 
 
-def promote_and_sweep_ir_webcasts(portfolio, all_props, deadline=None):
+def promote_and_sweep_ir_webcasts(portfolio, all_props, deadline=None, access_token=None, config=None, send_pushplus_fn=None):
     """
     通道 B：
     1. 将已到会后时间窗的 `scheduled_webcast` 自动从官网 IR 抓取真实播放链接并晋升为 `queued_webcast`；
@@ -1328,6 +1328,31 @@ def promote_and_sweep_ir_webcasts(portfolio, all_props, deadline=None):
         retries = int(doc.get("retryCount") or 0)
         stock = portfolio_map.get(sym) or {}
         ir_url = str(doc.get("irUrl") or stock.get("ir_url") or "").strip()
+
+        # 优先检索 StockAnalysis 是否已提供免费文字实录：命中则直接转译归档，省去高失败率的音频抓流
+        if not wurl and access_token and config and stock:
+            try:
+                import stockanalysis_transcripts
+                sa_hit = stockanalysis_transcripts.find_matching_transcript(sym, event_date, conf_title)
+                if sa_hit:
+                    job_obj = {"id": pid, **doc}
+                    sa_res = stockanalysis_transcripts.process_single_transcript(
+                        access_token=access_token,
+                        config=config,
+                        stock=stock,
+                        item=sa_hit,
+                        send_pushplus_fn=send_pushplus_fn,
+                        send_push=bool(send_pushplus_fn),
+                        job_doc=job_obj,
+                        deadline=deadline,
+                    )
+                    if sa_res.get("ok"):
+                        doc.update(job_obj)
+                        promoted += 1
+                        print(f"[INFO] Resolved scheduled_webcast via StockAnalysis for {sym}: {sa_hit.get('detailSlug')}")
+                        continue
+            except Exception as sae:
+                print(f"[WARN] StockAnalysis pre-check failed for {sym}: {sae}")
 
         if not wurl and (ir_url or doc.get("announcementUrl")):
             extra_u = [doc.get("announcementUrl")] if doc.get("announcementUrl") else []
@@ -1508,7 +1533,14 @@ def process_queued_desk_webcasts(access_token, config, portfolio, send_pushplus_
         return 0
 
     try:
-        promote_and_sweep_ir_webcasts(portfolio, all_props, deadline=deadline)
+        promote_and_sweep_ir_webcasts(
+            portfolio,
+            all_props,
+            deadline=deadline,
+            access_token=access_token,
+            config=config,
+            send_pushplus_fn=send_pushplus_fn,
+        )
     except Exception as pe:
         print(f"[WARN] promote_and_sweep_ir_webcasts skipped: {pe}")
 
