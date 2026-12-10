@@ -53,6 +53,22 @@ class CaptchaBlockedError(RuntimeError):
     pass
 
 
+def _is_generic_ir_listing_url(url):
+    """判断是否为公司官网通用的 Events/IR 列表首页（非具体单场会议播放或详情页）。"""
+    u = str(url or "").strip()
+    if not u:
+        return True
+    if WEBCAST_HOST_PAT.search(u) or STREAM_EXT_PAT.search(u):
+        return False
+    p = urllib.parse.urlparse(u)
+    path = (p.path or "/").rstrip("/").lower()
+    if not path:
+        return True
+    if re.search(r"/(events?|events-and-presentations|events-publications(?:/events)?|news-events(?:/events(?:-presentations)?)?|news-and-events(?:/events(?:-and-presentations)?)?|presentations?|webcasts?|investors?)(?:/default\.aspx|/index\.html?)?$", path):
+        return True
+    return False
+
+
 def _update_job_status(job_doc, status, summary, extra=None):
     """安全更新 proposals 状态，严格保留 createdAt 满足 firestore.rules。"""
     try:
@@ -1087,6 +1103,8 @@ def auto_register_conference_from_event(ev, facts, api_key=""):
         start_dt = _parse_iso_utc(ses.get("start_utc")) or _parse_iso_utc(f"{event_date}T21:30:00Z")
         after_dt = start_dt + datetime.timedelta(minutes=75)
         wurl = str(ses.get("webcast_url") or "").strip()
+        if wurl and _is_generic_ir_listing_url(wurl):
+            wurl = ""
         if not wurl and len(found_urls) == 1:
             wurl = found_urls[0]
 
@@ -1303,6 +1321,8 @@ def promote_and_sweep_ir_webcasts(portfolio, all_props, deadline=None):
 
         sym = str(doc.get("sym") or "").upper().strip()
         wurl = str(doc.get("webcastUrl") or "").strip()
+        if wurl and _is_generic_ir_listing_url(wurl):
+            wurl = ""
         conf_title = str(doc.get("confTitle") or "").strip()
         event_date = str(doc.get("eventDate") or "").strip()
         retries = int(doc.get("retryCount") or 0)

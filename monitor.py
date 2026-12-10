@@ -49,12 +49,12 @@ GEMINI_TRIAGE_MODELS = [
 ]
 
 GEMINI_DEEP_MODELS = [
-    "gemini-4-hydrogen",
     "gemini-3-flash-preview",
     "gemini-3.5-flash-lite",
     "gemini-3.1-flash-lite",
     "gemini-flash-lite-latest",
     "gemini-3.5-flash",
+    "gemini-4-hydrogen",
 ]
 
 
@@ -3427,20 +3427,27 @@ def trigger_next_github_relay(config, force=False):
         for qrun in (res.get("workflow_runs") or []):
             rid = qrun.get("id")
             c_at = str(qrun.get("created_at") or "")
-            is_stale = False
+            age_sec = 0.0
             if c_at:
                 try:
                     c_dt = datetime.datetime.strptime(c_at, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
-                    if (now_utc - c_dt).total_seconds() > 25 * 60:
-                        is_stale = True
+                    age_sec = (now_utc - c_dt).total_seconds()
                 except Exception:
                     pass
-            if is_stale and rid:
+            if age_sec > 24 * 3600:
+                # 超过 24 小时的历史僵尸排队单直接忽略，避免反复调用 cancel 产生 409 日志噪音
+                continue
+            if age_sec > 25 * 60 and rid:
                 try:
                     c_url = f"https://api.github.com/repos/liwenzhong3312-a11y/us-stock-catalyst-monitor/actions/runs/{rid}/cancel"
                     creq = urllib.request.Request(c_url, data=b"", headers=headers, method="POST")
                     with urllib.request.urlopen(creq, timeout=8) as cresp:
                         print(f"[INFO] Cancelled stale queued run {rid} (created_at={c_at}, HTTP {cresp.status}).")
+                except urllib.error.HTTPError as ce:
+                    if ce.code == 409:
+                        print(f"[INFO] Ignored un-cancellable stale queued run {rid} (HTTP 409).")
+                    else:
+                        print(f"[WARN] Failed cancelling stale queued run {rid}: {ce}")
                 except Exception as ce:
                     print(f"[WARN] Failed cancelling stale queued run {rid}: {ce}")
             else:
@@ -3620,8 +3627,8 @@ def main(duration_minutes=0):
                     except Exception as hbe:
                         print(f"[WARN] Desk IR heartbeat failed: {hbe}")
 
-                # 云盘投研库与 Webcast 队列放入后台线程异步巡检，彻底解除对新闻/IR 轮询的阻塞
-                if os.environ.get("SYNC_DRIVE_VAULT", "0") == "1" and (now_t - last_vault_check >= 90) and time.time() < end_time - 60:
+                # 云盘投研库与 Webcast 队列放入后台线程异步巡检，彻底解除对新闻/IR 轮询的阻塞（每 14 分钟运行最多扫描 1~2 次，避免打爆 Drive API 每分钟 Queries 配额）
+                if os.environ.get("SYNC_DRIVE_VAULT", "0") == "1" and (last_vault_check == 0 or (now_t - last_vault_check >= 600)) and time.time() < end_time - 60:
                     if bg_thread is None or not bg_thread.is_alive():
                         last_vault_check = time.time()
                         bg_thread = threading.Thread(target=_run_background_heavy_jobs, daemon=True)

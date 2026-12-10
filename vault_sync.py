@@ -36,26 +36,26 @@ VAULT_MODELS = [
     "gemini-3.5-flash-lite",
     "gemini-3.1-flash-lite",
     "gemini-flash-lite-latest",
-    "gemini-4-hydrogen",
     "gemini-3.5-flash",
+    "gemini-4-hydrogen",
 ]
 
 VAULT_DEEP_MODELS = [
     "gemini-3-flash-preview",
-    "gemini-4-hydrogen",
     "gemini-3.5-flash-lite",
     "gemini-3.1-flash-lite",
     "gemini-flash-lite-latest",
     "gemini-3.5-flash",
+    "gemini-4-hydrogen",
 ]
 
 VAULT_ANALYST_MODELS = [
-    "gemini-4-hydrogen",
     "gemini-3-flash-preview",
     "gemini-3.5-flash-lite",
     "gemini-3.1-flash-lite",
     "gemini-flash-lite-latest",
     "gemini-3.5-flash",
+    "gemini-4-hydrogen",
 ]
 
 _KEY_INDEX = 0
@@ -89,6 +89,8 @@ def http_json(url, method="GET", headers=None, payload=None, timeout=60):
         req_headers.setdefault("Content-Type", "application/json; charset=utf-8")
     is_google_ws = ("googleapis.com/drive" in url) or ("sheets.googleapis.com" in url)
     max_attempts = 4 if is_google_ws else 3
+    if "googleapis.com/drive" in url:
+        time.sleep(0.18)
     for attempt in range(max_attempts):
         try:
             req = urllib.request.Request(url, data=data, headers=req_headers, method=method)
