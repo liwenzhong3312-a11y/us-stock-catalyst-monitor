@@ -230,7 +230,7 @@ function wd_dispatchMonitor() {
   const res = wd_listRuns_(pat, WD_MONITOR_REPO, WD_MONITOR_WF, 8);
   if (!res.ok || !res.data) {
     wd_maybeRedAlert_(pushTok, "monitor_api_err", "🚨【哨兵监控异常】无法访问 GitHub Actions API",
-      "检测时间：" + info.bjStr + "（美东 " + info.etStr + "）<br>HTTP 状态：" + res.status + "，请检查 GITHUB_PAT 权限或有效期。");
+      "检测时间：" + info.bjStr + " 北京时间<br>HTTP 状态：" + res.status + "，请检查 GITHUB_PAT 权限或有效期。");
     return;
   }
 
@@ -280,7 +280,7 @@ function wd_dispatchMonitor() {
         pushTok,
         "monitor_down",
         "🚨【实时哨兵失联警报】" + (recentFailures >= 2 ? "连续执行失败" : "断棒超 45 分钟"),
-        "当前时间：" + info.bjStr + "（美东 " + info.etStr + "）<br>" +
+        "当前时间：" + info.bjStr + " 北京时间<br>" +
         "异常原因：<b>" + reason + "</b><br>" +
         "自动处理：看门狗已强制尝试重新唤醒 monitor.yml，如持续报警请打开 GitHub Actions 检查报错。"
       );
@@ -290,7 +290,7 @@ function wd_dispatchMonitor() {
       wd_sendPush_(
         pushTok,
         "🟢【实时哨兵已恢复正常】",
-        "<div style='font-family:sans-serif;font-size:14px;'>美东交易监控已恢复正常接力，最新一次成功运行距今仅 <b>" + gapMins + " 分钟</b>（" + info.bjStr + "）。</div>"
+        "<div style='font-family:sans-serif;font-size:14px;'>监控已恢复正常接力，最新一次成功运行距今仅 <b>" + gapMins + " 分钟</b>（" + info.bjStr + " 北京时间）。</div>"
       );
     }
   }

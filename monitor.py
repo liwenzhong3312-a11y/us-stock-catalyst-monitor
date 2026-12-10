@@ -1175,21 +1175,52 @@ def fetch_sec_edgar_events(stock, cik, max_age_hours=36):
 
 
 def format_pub_time(dt, time_label="原始发布时间"):
-    """将 UTC/带时区时间格式化为：美东时间 + 北京时间，让用户一眼看清信息真实发布时刻"""
+    """将 UTC/带时区时间统一格式化为北京时间，清晰直观"""
     if not dt or not isinstance(dt, datetime.datetime):
         return "未知时间"
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=datetime.timezone.utc)
-    try:
-        from zoneinfo import ZoneInfo
-        et_dt = dt.astimezone(ZoneInfo("America/New_York"))
-        et_str = et_dt.strftime("%Y-%m-%d %H:%M %Z")
-    except Exception:
-        et_dt = dt.astimezone(datetime.timezone(datetime.timedelta(hours=-4)))
-        et_str = et_dt.strftime("%Y-%m-%d %H:%M EDT")
     bj_dt = dt.astimezone(datetime.timezone(datetime.timedelta(hours=8)))
     bj_str = bj_dt.strftime("%Y-%m-%d %H:%M")
-    return f"{bj_str} 北京时间（{et_str}）"
+    return f"{bj_str} 北京时间"
+
+
+def _clean_source_display(ev):
+    """清洗并兜底事件信源展示名称：剥离邮箱尖括号，若为空则从 URL/类型自动识别，确保永不空缺。"""
+    raw = str((ev or {}).get("source") or "").strip()
+    cleaned = re.sub(r"<[^<>]*@[^<>]*>", "", raw).strip()
+    cleaned = cleaned.replace('"', "").replace("'", "")
+    cleaned = re.sub(r'^[\s]+|[\s:：|｜]+$', "", cleaned).strip()
+    cleaned = re.sub(r"\s+", " ", cleaned)
+    if cleaned and cleaned not in ("未知", "未知信源", "-", "—"):
+        return cleaned
+    url = str((ev or {}).get("url") or "").lower()
+    if "sec.gov" in url:
+        return "SEC EDGAR 官方申报"
+    if "finance.yahoo.com" in url:
+        return "Yahoo Finance"
+    if "news.google.com" in url:
+        return "Google News 财经快讯"
+    if "globenewswire.com" in url:
+        return "GlobeNewswire 官方通稿"
+    if "businesswire.com" in url:
+        return "Business Wire 官方通稿"
+    if "prnewswire.com" in url:
+        return "PR Newswire 官方通稿"
+    if "biocentury.com" in url:
+        return "BioCentury Official RSS"
+    if "biopharmadive.com" in url:
+        return "BioPharma Dive"
+    if "clinicaltrialsarena.com" in url:
+        return "Clinical Trials Arena"
+    if "fda.gov" in url:
+        return "FDA Newsroom"
+    if "medcitynews.com" in url:
+        return "MedCity News"
+    m_host = re.search(r"https?://(?:www\.)?([^/]+)", url)
+    if m_host:
+        return f"网站来源 ({m_host.group(1)})"
+    return "外部实时情报源"
 
 
 def has_substantive_body(title, body_en):
@@ -1967,12 +1998,14 @@ def process_competitor_radar_event(ev, theme, comp, config, access_token, proces
     holdings_str = "/".join(holdings)
     push_title = f"⚡【同靶点映射 → 影响 {holdings_str}】{comp_tk} | {title_cn[:48]}"
     pub_time_str = format_pub_time(ev.get("published_at"))
+    src_disp = _clean_source_display(ev)
     html_body = f"""
     <div style="font-family:sans-serif;line-height:1.68;font-size:14px;">
       <p style="margin:0 0 6px 0;font-size:13px;opacity:0.85;">
         🎯 <b>赛道雷达</b>：{html.escape(theme_name)} ｜ <b>映射判定</b>：{html.escape(impact)}<br/>
         🧪 <b>竞品</b>：{html.escape(comp_tk)}（{html.escape(comp_co)} · {html.escape(asset_name)}）<br/>
-        🕒 {html.escape(pub_time_str)} ｜ 📡 {html.escape(ev.get('source',''))}
+        🕒 发布时间：{html.escape(pub_time_str)}<br/>
+        📡 信源：{html.escape(src_disp)}
       </p>
       <div style="background:rgba(128,128,128,0.12);border-left:4px solid #0284c7;padding:10px 14px;margin:10px 0;border-radius:4px;">
         <div style="font-weight:bold;margin-bottom:4px;">⚖️ 映射结论：{html.escape(impact)}</div>
@@ -3050,13 +3083,14 @@ def process_single_event(ev, config, access_token, vault_knowledge, processed_id
             return
 
         push_title = f"【行业速览】{media_name} | {topic_cn}"
-        pub_time_str = format_pub_time(ev.get("published_at"), time_label="邮件发送时间")
+        pub_time_str = format_pub_time(ev.get("published_at"), time_label="发布时间")
+        src_disp = _clean_source_display(ev)
         html_body = f"""
         <div style="font-family:sans-serif;line-height:1.68;font-size:14px;">
           <p style="margin:0 0 6px 0;font-size:13px;opacity:0.85;">
             <b>{html.escape(media_name)}</b> ｜ 生科行业要闻速览<br/>
-            🕒 {html.escape(pub_time_str)}<br/>
-            📡 信源：{html.escape(ev['source'])}
+            🕒 发布时间：{html.escape(pub_time_str)}<br/>
+            📡 信源：{html.escape(src_disp)}
           </p>
           <hr style="border:none;border-top:1px solid rgba(128,128,128,0.3);margin:8px 0;"/>
           <div style="margin:8px 0;font-size:14px;">{format_body_for_wechat_html(digest_text)}</div>
@@ -3217,12 +3251,13 @@ def process_single_event(ev, config, access_token, vault_knowledge, processed_id
         </div>
         """
 
+    src_disp = _clean_source_display(ev)
     unified_html = f"""
     <div style="font-family:sans-serif;line-height:1.68;font-size:14px;">
       <p style="margin:0 0 6px 0;font-size:13px;opacity:0.85;">
         <b>{stock['ticker']}</b> ({stock['company']}) ｜ {category} ｜ <b>影响评分：{score}/10</b><br/>
         🕒 {html.escape(time_label)}：{html.escape(pub_time_str)}<br/>
-        📡 信源：{html.escape(ev['source'])}
+        📡 信源：{html.escape(src_disp)}
       </p>
       <div style="margin:8px 0;line-height:1.5;">
         <div style="font-size:12.5px;opacity:0.78;">【原标题】{html.escape(ev['title'])}</div>

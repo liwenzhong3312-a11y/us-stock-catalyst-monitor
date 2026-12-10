@@ -224,10 +224,12 @@ def run_intraday_sentinel(
                 if ev_id not in processed_ids:
                     dir_cn = "急涨" if chg_pct >= 0 else "急跌"
                     vol_mult = (q["vol"] / q["avgVol"]) if q["avgVol"] > 0 else 1.0
+                    bj_now = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=8)).strftime("%Y-%m-%d %H:%M")
                     p_title = f"⚡【盘中异动】{sym} 无公告{dir_cn} {abs(chg_pct):.1f}%（现价 ${q['price']:.2f}）"
                     p_html = (
                         f"<div style='font-family:sans-serif;line-height:1.65;font-size:14px;'>"
-                        f"<p><b>{html.escape(p_title)}</b></p>"
+                        f"<p style='margin:0 0 6px;'><b>{html.escape(p_title)}</b></p>"
+                        f"<p style='font-size:12.5px;color:#475569;margin:0 0 8px;'>🕒 发布时间：{bj_now} 北京时间 ｜ 📡 信源：Yahoo Finance 实时行情</p>"
                         f"<p>前收：<b>${q['prevClose']:.2f}</b> → 盘中：<b>${q['price']:.2f}</b>（{chg_pct:+.1f}%）<br>"
                         f"波动幅度约 <b>{(abs(diff)/q['atr14']):.1f}× ATR14</b>，当前成交量 {q['vol']:,} 股（约 {vol_mult:.1f}× 日均）。</p>"
                         f"<p style='background:#fef2f2;border-left:3px solid #dc2626;padding:8px 10px;'>"
@@ -252,10 +254,12 @@ def run_intraday_sentinel(
                 ev_id = f"intraday_opt_{sym}_{et_date}_{h['exp']}_{h['side']}{h['strike']:g}"
                 if ev_id not in processed_ids:
                     side_cn = "看涨(Call)" if h["side"] == "C" else "看跌(Put)"
+                    bj_now = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=8)).strftime("%Y-%m-%d %H:%M")
                     p_title = f"⚡【盘中期权大单】{sym} {h['exp'][5:]} ${h['strike']:g}{h['side']} 成交 {h['vol']:,}张 (~${h['notional']/1000:.0f}K)"
                     p_html = (
                         f"<div style='font-family:sans-serif;line-height:1.65;font-size:14px;'>"
-                        f"<p><b>{html.escape(p_title)}</b></p>"
+                        f"<p style='margin:0 0 6px;'><b>{html.escape(p_title)}</b></p>"
+                        f"<p style='font-size:12.5px;color:#475569;margin:0 0 8px;'>🕒 发布时间：{bj_now} 北京时间 ｜ 📡 信源：Yahoo Finance 实时期权链</p>"
                         f"<p>标的：<b>{html.escape(sym)}</b> · 合约：<b>{html.escape(h['exp'])} ${h['strike']:g} {side_cn}</b><br>"
                         f"盘中成交量：<b>{h['vol']:,} 张</b> · 参考价：${h['px']:.2f} · 估算权利金：<b>~${h['notional']:,.0f}</b> · IV：{h['iv']}%</p>"
                         f"<p style='background:#fffbeb;border-left:3px solid #d97706;padding:8px 10px;'>"
