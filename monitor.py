@@ -1468,8 +1468,51 @@ def _extract_official_newsroom_items(url, max_items=6):
     return items
 
 
+_MONTH_MAP = {
+    "jan": 1, "january": 1, "feb": 2, "february": 2, "mar": 3, "march": 3,
+    "apr": 4, "april": 4, "may": 5, "jun": 6, "june": 6, "jul": 7, "july": 7,
+    "aug": 8, "august": 8, "sep": 9, "sept": 9, "september": 9,
+    "oct": 10, "october": 10, "nov": 11, "november": 11, "dec": 12, "december": 12,
+}
+
+
+def _extract_article_pub_date(text, url=""):
+    """从新闻稿正文头部或 URL 提取发布日期（UTC），用于过滤官网上的陈年旧闻。"""
+    head = (text or "")[:1800]
+    m_iso = re.search(r"\b(20\d{2})[-/](\d{1,2})[-/](\d{1,2})\b", head) or re.search(r"/(20\d{2})[-_/](\d{1,2})[-_/](\d{1,2})/", url or "")
+    if m_iso:
+        try:
+            y, mo, da = int(m_iso.group(1)), int(m_iso.group(2)), int(m_iso.group(3))
+            return datetime.datetime(y, mo, da, 12, 0, tzinfo=datetime.timezone.utc)
+        except Exception:
+            pass
+    m_en1 = re.search(
+        r"\b(Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t|tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\s+(\d{1,2}),?\s+(20\d{2})\b",
+        head, re.I,
+    )
+    if m_en1:
+        mo = _MONTH_MAP.get(m_en1.group(1).lower())
+        if mo:
+            try:
+                return datetime.datetime(int(m_en1.group(3)), mo, int(m_en1.group(2)), 12, 0, tzinfo=datetime.timezone.utc)
+            except Exception:
+                pass
+    m_en2 = re.search(
+        r"\b(\d{1,2})\s+(Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t|tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?),?\s+(20\d{2})\b",
+        head, re.I,
+    )
+    if m_en2:
+        mo = _MONTH_MAP.get(m_en2.group(2).lower())
+        if mo:
+            try:
+                return datetime.datetime(int(m_en2.group(3)), mo, int(m_en2.group(1)), 12, 0, tzinfo=datetime.timezone.utc)
+            except Exception:
+                pass
+    return None
+
+
 def _scan_official_newsroom(ent, processed_ids, now_utc):
-    """第一优先级直连扫竞品官网 Newsroom，命中新公告生成 is_official=True 一手竞品事件。"""
+    """第一优先级直连扫竞品官网 Newsroom，带 72h 日期过滤防止首扫推陈年旧闻轰炸。"""
     off_url = ent.get("official_news_url") or ""
     if not off_url:
         return []
@@ -1479,7 +1522,7 @@ def _scan_official_newsroom(ent, processed_ids, now_utc):
     co_tag = re.sub(r"[^A-Za-z0-9]+", "", str(ent.get("ticker") or comp.get("company") or "")).upper()[:12] or "OFF"
     # 针对单管线核心未上市Biotech，官网凡含临床/监管动词也视为潜在重点；其它仅匹配严格关键词
     is_focused_unlisted = any(x in off_url.lower() for x in ("pelagepharma", "hopemedinc"))
-    for it in items:
+    for idx, it in enumerate(items):
         tit = it["title"]
         link = it["url"]
         matched = match_radar_keywords(tit, ent["keywords"]) or (
@@ -1492,6 +1535,19 @@ def _scan_official_newsroom(ent, processed_ids, now_utc):
         if processed_ids is not None and ev_id in processed_ids:
             continue
         body_en = fetch_webpage_plain_text(link, is_sec=False, max_chars=22000) or tit
+        pub_dt = _extract_article_pub_date(f"{tit}\n{body_en}", link)
+        if pub_dt is not None:
+            age_h = (now_utc - pub_dt).total_seconds() / 3600.0
+            if age_h > 72:
+                if processed_ids is not None:
+                    processed_ids.add(ev_id)
+                continue
+        else:
+            # 解析不出发布日期的官网条目，只保留置顶第1条防历史页群发
+            if idx > 0:
+                if processed_ids is not None:
+                    processed_ids.add(ev_id)
+                continue
         if len(body_en.strip()) < 40:
             body_en = tit
         out.append({
@@ -1501,12 +1557,14 @@ def _scan_official_newsroom(ent, processed_ids, now_utc):
             "has_substantive_body": len(body_en) >= 100,
             "stock": {"ticker": ent["ticker"], "company": comp.get("company", ent["ticker"])},
             "source": f"公司官网一手直连 ({comp.get('asset', ent['ticker']).split('（')[0]})",
-            "published_at": now_utc,
+            "published_at": pub_dt or now_utc,
             "title": tit,
             "body_en": body_en,
             "url": link,
             "_radar_matches": [ent],
         })
+        if len(out) >= 2:
+            break
     return out
 
 
@@ -3326,11 +3384,34 @@ def trigger_next_github_relay(config, force=False):
         "User-Agent": "AntigravityBiotechMonitor/3.0",
     }
     try:
-        # 检查是否已有排队中的任务，避免重复堆积
-        runs_url = "https://api.github.com/repos/liwenzhong3312-a11y/us-stock-catalyst-monitor/actions/runs?status=queued&per_page=5"
+        # 检查 queued 任务，自动清理排队超过 25 分钟的僵尸 run，避免阻塞整个接力链
+        runs_url = "https://api.github.com/repos/liwenzhong3312-a11y/us-stock-catalyst-monitor/actions/runs?status=queued&per_page=8"
         res = http_json(runs_url, headers=headers, timeout=10)
-        if res.get("total_count", 0) > 0:
-            print("[INFO] Next GitHub Actions run is already queued, skipping self-dispatch.")
+        now_utc = datetime.datetime.now(datetime.timezone.utc)
+        active_queued = 0
+        for qrun in (res.get("workflow_runs") or []):
+            rid = qrun.get("id")
+            c_at = str(qrun.get("created_at") or "")
+            is_stale = False
+            if c_at:
+                try:
+                    c_dt = datetime.datetime.strptime(c_at, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
+                    if (now_utc - c_dt).total_seconds() > 25 * 60:
+                        is_stale = True
+                except Exception:
+                    pass
+            if is_stale and rid:
+                try:
+                    c_url = f"https://api.github.com/repos/liwenzhong3312-a11y/us-stock-catalyst-monitor/actions/runs/{rid}/cancel"
+                    creq = urllib.request.Request(c_url, data=b"", headers=headers, method="POST")
+                    with urllib.request.urlopen(creq, timeout=8) as cresp:
+                        print(f"[INFO] Cancelled stale queued run {rid} (created_at={c_at}, HTTP {cresp.status}).")
+                except Exception as ce:
+                    print(f"[WARN] Failed cancelling stale queued run {rid}: {ce}")
+            else:
+                active_queued += 1
+        if active_queued > 0:
+            print(f"[INFO] Next GitHub Actions run is already queued ({active_queued} fresh), skipping self-dispatch.")
             return
         disp_url = "https://api.github.com/repos/liwenzhong3312-a11y/us-stock-catalyst-monitor/actions/workflows/monitor.yml/dispatches"
         req = urllib.request.Request(
