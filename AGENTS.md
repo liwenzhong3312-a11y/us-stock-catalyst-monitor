@@ -62,7 +62,7 @@
   2. 微信推送与 Sheet 归档完成后，通过后台异步队列写入研究台 `alerts` / `events` / `media`，**所有对 `tickers/{tk}` 的写入一律携带 `updateMask.fieldPaths` 并配合重读合并/乐观锁**，绝不覆盖用户手动编辑字段；
   3. 官方重大读出自动触发催化剂收口（`_auto_close_catalyst_on_official_readout`），重大变动与云盘新译文献通过 **3-Pass 买方流水线 (`extract_desk_proposal_items`)** 生成 `proposals` 待审核提案。
 - **会议文字实录与 Webcast 转译双通道**：
-  - **主源 (`stockanalysis_transcripts.py`)**：直连 StockAnalysis SvelteKit 接口秒级拉取财报会与投行大会官方英文逐字稿，生成英文原稿 PDF + 左英右中 `[译].pdf` 并提炼提案；
-  - **音频嗅探转译 (`webcast_pipeline.py`)**：处理网页端提交的 `queued_webcast`（含 25 分钟 `transcribing` 僵尸回收、URL SSRF 校验）或云盘音频文件，经 `ffmpeg` **10 分钟（600s）** 切片 + Gemini 听音生成完整英文逐字稿与双语 PDF。
+  - **主源 (`stockanalysis_transcripts.py`)**：直连 StockAnalysis SvelteKit 接口秒级拉取财报会与投行大会官方英文逐字稿，生成英文原稿 PDF + 左英右中 `[译].pdf` 并提炼提案；**仅扫描最近 60 天（2 个月）实录**，且若 Google Drive 云盘中已存在同场会议实录/纪要文件则自动跳过不重复爬取；
+  - **音频嗅探转译 (`webcast_pipeline.py`)**：自动预约会议（无论是否已有音频链接 `wurl`）一律先查云盘是否已有、再优先查 StockAnalysis 免费实录，仅在未收录时才降级触发 Playwright 嗅探抓流 + `ffmpeg` **10 分钟（600s）** 切片 + Gemini 听音生成完整英文逐字稿与双语 PDF（同样支持云盘直接拖入音频文件）。
 - **网页端文本导入队列 (`import_worker.py`)**：
   - 在后台线程消费 Firestore `proposals` 中 `status="queued_import"` 的粘贴文本解析任务，采用乐观锁抢占与僵尸 `parsing` 回收，完成后转为 `pending` 待审核。

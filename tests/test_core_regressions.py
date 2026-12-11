@@ -13,6 +13,7 @@ import gemini_client
 import import_worker
 import intraday_sentinel
 import monitor
+import stockanalysis_transcripts
 import webcast_pipeline
 
 
@@ -247,6 +248,69 @@ class TestWebcastSecurityAndFilters(unittest.TestCase):
         self.assertTrue(webcast_pipeline._is_generic_ir_listing_url("https://ir.example.com/investor-relations"))
         self.assertFalse(webcast_pipeline._is_generic_ir_listing_url("https://wsw.com/webcast/jeff256/absi/123456"))
         self.assertFalse(webcast_pipeline._is_generic_ir_listing_url("https://cdn.example.com/stream.m3u8"))
+
+    def test_drive_dedup_and_60d_window_and_stockanalysis_priority_with_wurl(self):
+        # 1. Drive coverage check: skips matching transcript/conference note, never blocks on ordinary Deck/10-Q
+        drive_files = {
+            "2026-12-01-ARWR_Investor_Deck.pdf",
+            "2026-12-01-ARWR_Citi_Healthcare_Transcript[译].pdf",
+            "ARWR_Q3_2026_Earnings_Call_Transcript.pdf",
+        }
+        self.assertTrue(
+            stockanalysis_transcripts.is_transcript_covered_by_drive(
+                "2026-12-01", "Citi Annual Global Healthcare Conference", "citi-annual-global-healthcare-conference", drive_files, ticker="ARWR"
+            )
+        )
+        self.assertTrue(
+            stockanalysis_transcripts.is_transcript_covered_by_drive(
+                "2026-11-24", "Q3 2026 Earnings Call", "q3-2026-earnings-call", drive_files, ticker="ARWR"
+            )
+        )
+        self.assertFalse(
+            stockanalysis_transcripts.is_transcript_covered_by_drive(
+                "2026-12-01", "Jefferies London Healthcare Conference", "jefferies-london", {"2026-12-01-ARWR_Investor_Deck.pdf"}, ticker="ARWR"
+            )
+        )
+
+        # 2. 60-day window filters out transcripts older than 60 days
+        old_date = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=75)).strftime("%Y-%m-%d")
+        recent_date = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=10)).strftime("%Y-%m-%d")
+        listing = [
+            {"eventDate": old_date, "eventTitle": "Old Citi Conference", "detailSlug": "old-citi"},
+            {"eventDate": recent_date, "eventTitle": "Recent Citi Conference", "detailSlug": "recent-citi"},
+        ]
+        with patch.object(stockanalysis_transcripts, "fetch_transcript_list", return_value=listing):
+            self.assertIsNone(stockanalysis_transcripts.find_matching_transcript("ARWR", old_date, "Old Citi Conference"))
+            hit = stockanalysis_transcripts.find_matching_transcript("ARWR", recent_date, "Recent Citi Conference")
+            self.assertIsNotNone(hit)
+            self.assertEqual(hit["detailSlug"], "recent-citi")
+
+        # 3. Even when scheduled_webcast already has a webcastUrl (wurl), StockAnalysis is checked first
+        past_utc = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        props = {
+            "wc_1": {
+                "sym": "ARWR",
+                "status": "scheduled_webcast",
+                "scheduledAfterUtc": past_utc,
+                "eventDate": recent_date,
+                "confTitle": "Recent Citi Conference",
+                "webcastUrl": "https://wsw.com/webcast/citi/arwr/999",
+            }
+        }
+        with patch.object(desk_bridge, "is_enabled", return_value=True), \
+             patch.object(desk_bridge, "get_doc", return_value={"updatedAt": datetime.datetime.now(datetime.timezone.utc).isoformat()}), \
+             patch.object(stockanalysis_transcripts, "collect_drive_filenames_by_ticker", return_value={"ARWR": set()}), \
+             patch.object(stockanalysis_transcripts, "find_matching_transcript", return_value=listing[1]) as mock_find, \
+             patch.object(stockanalysis_transcripts, "process_single_transcript", return_value={"ok": True}) as mock_proc:
+            promoted = webcast_pipeline.promote_and_sweep_ir_webcasts(
+                [{"ticker": "ARWR", "company": "Arrowhead"}],
+                props,
+                access_token="tok",
+                config={"GEMINI_API_KEY": "k1"},
+            )
+        self.assertEqual(promoted, 1)
+        mock_find.assert_called_once()
+        mock_proc.assert_called_once()
 
 
 if __name__ == "__main__":

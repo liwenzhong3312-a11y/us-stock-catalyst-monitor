@@ -176,9 +176,100 @@ def _safe_slug_label(ticker, detail_slug, event_title, event_date):
     return f"{dt}-{ticker.upper()}_{clean_tit}"
 
 
-def find_matching_transcript(ticker, event_date="", conf_title="", max_age_days=45):
+_TRANSCRIPT_MARKER_RE = re.compile(
+    r"(?i)(transcript|逐字稿|纪要|实录|webcast|fireside|conference|earnings|(?<![A-Za-z0-9])call(?![A-Za-z0-9])|"
+    r"jefferies|evercore|citi|piper|jpm|jp\s*morgan|morgan\s*stanley|goldman|cowen|"
+    r"leerink|barclays|stifel|bofa|ubs|cantor|truist|oppenheimer|needham|wainwright|rbc|wells\s*fargo)"
+)
+_EXPLICIT_TRANSCRIPT_RE = re.compile(r"(?i)(transcript|逐字稿|纪要|实录|webcast)")
+_STOP_CONF_TOKENS = frozenset({
+    "global", "healthcare", "health", "conference", "annual", "investor", "investors",
+    "fireside", "chat", "virtual", "symposium", "summit", "forum", "day", "the", "and",
+    "for", "with", "inc", "corp", "study", "update", "result", "results", "call",
+    "earnings", "2024", "2025", "2026", "2027",
+})
+
+
+def _extract_conf_tokens(text):
+    return [
+        w.lower()
+        for w in re.findall(r"[A-Za-z0-9\u4e00-\u9fa5]{2,}", str(text or "").replace("_", " "))
+        if w.lower() not in _STOP_CONF_TOKENS
+    ]
+
+
+def _extract_quarter_year(text):
+    s = str(text or "").replace("_", " ")
+    m1 = re.search(r"(?i)\bQ([1-4])\s*(?:20)?(2[4-9]|3[0-5])\b", s)
+    if m1:
+        return int(m1.group(1)), 2000 + int(m1.group(2))
+    m2 = re.search(r"(?i)\b([1-4])Q\s*(?:20)?(2[4-9]|3[0-5])\b", s)
+    if m2:
+        return int(m2.group(1)), 2000 + int(m2.group(2))
+    m3 = re.search(r"(?i)\b(202[4-9]|203[0-5])\s*Q([1-4])\b", s)
+    if m3:
+        return int(m3.group(2)), int(m3.group(1))
+    return None
+
+
+def is_transcript_covered_by_drive(event_date, event_title, slug, drive_filenames, ticker=""):
+    """判断 Google Drive 云盘中是否已存在同一场会议的英文原稿/译文/纪要，避免从 StockAnalysis 重复爬取或抓流。"""
+    if not drive_filenames:
+        return False
+    expected_base = ""
+    if ticker and (event_title or slug):
+        expected_base = _safe_slug_label(ticker, slug, event_title, event_date).lower()
+
+    ev_dt = None
+    if event_date and re.match(r"^\d{4}-\d{2}-\d{2}$", str(event_date)):
+        try:
+            ev_dt = datetime.datetime.strptime(str(event_date), "%Y-%m-%d")
+        except Exception:
+            ev_dt = None
+
+    conf_tokens = _extract_conf_tokens(f"{event_title} {str(slug or '').replace('-', ' ')}")
+    ev_qy = _extract_quarter_year(f"{event_title} {slug}")
+
+    for raw_name in drive_filenames:
+        fname = str(raw_name or "").strip()
+        if not fname:
+            continue
+        stem = os.path.splitext(fname)[0]
+        stem = re.sub(r"(\[译\]|【译】)+$", "", stem).strip()
+        stem_low = stem.lower()
+
+        if expected_base and (stem_low == expected_base or stem_low.startswith(expected_base)):
+            return True
+
+        if not _TRANSCRIPT_MARKER_RE.search(stem):
+            continue
+
+        f_low = stem.lower()
+        # 1. 按文件名日期 ±2 天 + 会议特征匹配（不误杀同日普通 Investor Deck）
+        m_dt = re.search(r"(?<!\d)(20[123]\d)[.\-_]?(0[1-9]|1[0-2])[.\-_]?(0[1-9]|[12]\d|3[01])(?!\d)", stem)
+        if m_dt and ev_dt is not None:
+            try:
+                f_dt = datetime.datetime(int(m_dt.group(1)), int(m_dt.group(2)), int(m_dt.group(3)))
+                if abs((f_dt - ev_dt).days) <= 2:
+                    if _EXPLICIT_TRANSCRIPT_RE.search(stem):
+                        return True
+                    if conf_tokens and any(tok in f_low for tok in conf_tokens):
+                        return True
+            except Exception:
+                pass
+
+        # 2. 按财报季度+年份匹配（如 Q3 2026 Earnings Transcript）
+        if ev_qy and re.search(r"(?i)(transcript|逐字稿|纪要|实录|earnings|call\b|业绩|财报)", stem):
+            f_qy = _extract_quarter_year(stem)
+            if f_qy == ev_qy:
+                return True
+
+    return False
+
+
+def find_matching_transcript(ticker, event_date="", conf_title="", max_age_days=60):
     """
-    供 webcast_pipeline 在抓音频前优先查询 StockAnalysis 是否已有官方文字实录。
+    供 webcast_pipeline 在抓音频前优先查询 StockAnalysis 是否已有官方文字实录（仅限最近 max_age_days 天）。
     匹配则返回 listing item dict，否则返回 None。
     """
     try:
@@ -188,24 +279,25 @@ def find_matching_transcript(ticker, event_date="", conf_title="", max_age_days=
     if not items:
         return None
 
+    now_utc = datetime.datetime.now(datetime.timezone.utc)
     target_dt = None
     if event_date and re.match(r"^\d{4}-\d{2}-\d{2}$", str(event_date)):
-        target_dt = datetime.datetime.strptime(event_date, "%Y-%m-%d")
+        target_dt = datetime.datetime.strptime(event_date, "%Y-%m-%d").replace(tzinfo=datetime.timezone.utc)
 
-    kw_tokens = [
-        w.lower()
-        for w in re.findall(r"[A-Za-z0-9]{2,}", str(conf_title or ""))
-        if w.lower() not in ("global", "healthcare", "conference", "annual", "investor", "2025", "2026", "2027", "the", "and")
-    ]
+    kw_tokens = _extract_conf_tokens(conf_title)
     if any(cn in str(conf_title or "") for cn in ("财报", "业绩", "季报", "年报")):
         kw_tokens.extend(["q1", "q2", "q3", "q4", "fy", "earnings"])
 
-    for it in items[:10]:
+    for it in items[:12]:
         dt_str = str(it.get("eventDate") or "")[:10]
         tit = str(it.get("eventTitle") or "").lower()
         slug = str(it.get("detailSlug") or "").lower()
-        if target_dt and re.match(r"^\d{4}-\d{2}-\d{2}$", dt_str):
-            it_dt = datetime.datetime.strptime(dt_str, "%Y-%m-%d")
+        if not re.match(r"^\d{4}-\d{2}-\d{2}$", dt_str):
+            continue
+        it_dt = datetime.datetime.strptime(dt_str, "%Y-%m-%d").replace(tzinfo=datetime.timezone.utc)
+        if (now_utc - it_dt).days > max_age_days:
+            continue
+        if target_dt:
             diff_days = abs((it_dt - target_dt).days)
             if diff_days <= 3:
                 if not kw_tokens or any(k in tit or k in slug for k in kw_tokens):
@@ -214,12 +306,9 @@ def find_matching_transcript(ticker, event_date="", conf_title="", max_age_days=
                 if diff_days <= 1:
                     return it
         elif kw_tokens and any(k in tit or k in slug for k in kw_tokens):
-            if re.match(r"^\d{4}-\d{2}-\d{2}$", dt_str):
-                it_dt = datetime.datetime.strptime(dt_str, "%Y-%m-%d").replace(tzinfo=datetime.timezone.utc)
-                now_utc = datetime.datetime.now(datetime.timezone.utc)
-                age_days = (now_utc - it_dt).days
-                if 0 <= age_days <= max_age_days:
-                    return it
+            age_days = (now_utc - it_dt).days
+            if 0 <= age_days <= max_age_days:
+                return it
     return None
 
 
@@ -340,6 +429,42 @@ def process_single_transcript(
     }
 
 
+def collect_drive_filenames_by_ticker(access_token, stocks, vault_knowledge=None):
+    """一次性批量拉取各标的 Google Drive 目录及 Vault 表格中的已有文件名，供去重跳过。"""
+    files_by_tk = {}
+    if vault_knowledge:
+        for tk, notes in vault_knowledge.items():
+            for n in (notes or []):
+                m = re.search(r"🔹【[^|]+\|\s*([^】]+)】", str(n))
+                if m:
+                    files_by_tk.setdefault(tk.upper(), set()).add(m.group(1).strip())
+    if not access_token or not stocks:
+        return files_by_tk
+    try:
+        vtree = vault_sync.ensure_vault_folders(
+            access_token, stocks, auto_discover_new=False
+        )
+        folder_map = {}
+        for tk, s_folders in (vtree.get("stocks") or {}).items():
+            for role_key in ("internal", "folder"):
+                fid = (s_folders.get(role_key) or {}).get("id")
+                if fid:
+                    folder_map[fid] = tk.upper()
+        if folder_map:
+            grouped = vault_sync._batch_list_folder_files(access_token, list(folder_map.keys()))
+            for fid, flist in grouped.items():
+                tk = folder_map.get(fid)
+                if not tk:
+                    continue
+                for fm in flist:
+                    nm = str(fm.get("name") or "").strip()
+                    if nm:
+                        files_by_tk.setdefault(tk, set()).add(nm)
+    except Exception as e:
+        print(f"[WARN] Batch Drive filename lookup for StockAnalysis dedup failed: {e}")
+    return files_by_tk
+
+
 def sync_stockanalysis_transcripts(
     access_token,
     config,
@@ -348,10 +473,11 @@ def sync_stockanalysis_transcripts(
     deadline=None,
     max_items=2,
     scan_interval_sec=7200,
-    max_age_days=30,
+    max_age_days=60,
 ):
     """
-    周期巡检全部持仓/关注标的在 StockAnalysis 上新发布的会议实录。
+    周期巡检全部持仓/关注标的在 StockAnalysis 上最近 max_age_days 天（默认 60 天/2 个月）发布的会议实录。
+    若 Google Drive 云盘中已存在同场实录/纪要文件，则自动跳过不再爬取。
     每 scan_interval_sec (默认 2 小时) 扫描一次，单轮最多处理 max_items 篇。
     """
     if not portfolio:
@@ -372,9 +498,9 @@ def sync_stockanalysis_transcripts(
     seen_slugs = set(watcher.get("seenSlugs") or [])
     # 同步检查 Google Sheet Vault 与研究台已有 proposals 避免重复
     try:
-        v_ids, _ = vault_sync.load_vault_sheet_records(access_token)
+        v_ids, vault_knowledge = vault_sync.load_vault_sheet_records(access_token)
     except Exception:
-        v_ids = set()
+        v_ids, vault_knowledge = set(), {}
 
     existing_props = {}
     if desk_bridge.is_enabled():
@@ -391,6 +517,8 @@ def sync_stockanalysis_transcripts(
         if tk and tk not in seen_sym and tk != "GENSCI":
             seen_sym.add(tk)
             uniq_stocks.append(s)
+
+    drive_files_by_tk = collect_drive_filenames_by_ticker(access_token, uniq_stocks, vault_knowledge)
 
     processed = 0
     completed_full_scan = True
@@ -409,7 +537,8 @@ def sync_stockanalysis_transcripts(
             print(f"[WARN] StockAnalysis list failed for {sym}: {e}")
             continue
 
-        for it in items[:8]:
+        drive_names = drive_files_by_tk.get(sym, set())
+        for it in items[:12]:
             if processed >= max_items:
                 completed_full_scan = False
                 break
@@ -432,8 +561,16 @@ def sync_stockanalysis_transcripts(
                 seen_slugs.add(key)
                 continue
 
+            # 若硬盘/Google Drive 中已存有该场实录或纪要，则直接跳过，不再从 StockAnalysis 爬取
+            ev_title_str = str(it.get("eventTitle") or "")
+            if is_transcript_covered_by_drive(dt_str, ev_title_str, slug, drive_names, ticker=sym):
+                print(f"[INFO] Skipped StockAnalysis {sym} {slug} ({dt_str}): already covered in Google Drive.")
+                seen_slugs.add(key)
+                continue
+
             # 若已有同日同会议的 WC_ 成功转译记录也跳过避免重复
-            tit_low = str(it.get("eventTitle") or "").lower()
+            tit_low = ev_title_str.lower()
+            conf_kws = _extract_conf_tokens(ev_title_str)
             already_wc = any(
                 p.get("sym") == sym
                 and p.get("eventDate") == dt_str
@@ -443,6 +580,7 @@ def sync_stockanalysis_transcripts(
                     or ("evercore" in tit_low and "evercore" in str(p.get("confTitle") or "").lower())
                     or ("citi" in tit_low and "citi" in str(p.get("confTitle") or "").lower())
                     or ("piper" in tit_low and "piper" in str(p.get("confTitle") or "").lower())
+                    or (conf_kws and any(k in str(p.get("confTitle") or "").lower() for k in conf_kws))
                 )
                 for p in existing_props.values()
             )

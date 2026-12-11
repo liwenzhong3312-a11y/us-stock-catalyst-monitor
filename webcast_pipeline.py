@@ -1468,6 +1468,19 @@ def promote_and_sweep_ir_webcasts(portfolio, all_props, deadline=None, access_to
     now_utc = datetime.datetime.now(datetime.timezone.utc)
     portfolio_map = {str(s["ticker"]).upper(): s for s in portfolio}
     promoted = 0
+    drive_files_cache = None
+
+    def _get_drive_files_map():
+        nonlocal drive_files_cache
+        if drive_files_cache is None:
+            try:
+                import stockanalysis_transcripts
+                drive_files_cache = stockanalysis_transcripts.collect_drive_filenames_by_ticker(
+                    access_token, list(portfolio_map.values())
+                )
+            except Exception:
+                drive_files_cache = {}
+        return drive_files_cache
 
     # 1. 到点预约单定向取链与晋升
     for pid, doc in list(all_props.items()):
@@ -1489,11 +1502,30 @@ def promote_and_sweep_ir_webcasts(portfolio, all_props, deadline=None, access_to
         stock = portfolio_map.get(sym) or {}
         ir_url = str(doc.get("irUrl") or stock.get("ir_url") or "").strip()
 
-        # 优先检索 StockAnalysis 是否已提供免费文字实录：命中则直接转译归档，省去高失败率的音频抓流
-        if not wurl and access_token and config and stock:
+        # 0. 若云盘中已存在该场会议实录/纪要，直接跳过不再抓流或重复爬取
+        if access_token and stock:
             try:
                 import stockanalysis_transcripts
-                sa_hit = stockanalysis_transcripts.find_matching_transcript(sym, event_date, conf_title)
+                dfiles = _get_drive_files_map().get(sym, set())
+                if stockanalysis_transcripts.is_transcript_covered_by_drive(event_date, conf_title, "", dfiles, ticker=sym):
+                    note_msg = f"云盘已存在该场会议实录/纪要，跳过自动抓流与重复爬取（{now_utc.strftime('%Y-%m-%d')}）"
+                    payload = {k: v for k, v in doc.items() if k != "id"}
+                    payload["status"] = "dismissed"
+                    payload["doneAt"] = now_utc.isoformat()
+                    payload["summary"] = note_msg
+                    desk_bridge.patch_doc("proposals", pid, payload, timeout=8)
+                    desk_bridge.complete_ticker_session(sym, conf_title, event_date, "", summary_note=note_msg)
+                    doc.update(payload)
+                    print(f"[INFO] Skipped scheduled_webcast for {sym} ({event_date}): already covered in Google Drive.")
+                    continue
+            except Exception as dce:
+                print(f"[WARN] Drive coverage pre-check failed for {sym}: {dce}")
+
+        # 1. 无论是否已有 wurl，只要是自动预约的会议一律优先检索 StockAnalysis 免费文字实录（仅查最近 60 天）
+        if access_token and config and stock:
+            try:
+                import stockanalysis_transcripts
+                sa_hit = stockanalysis_transcripts.find_matching_transcript(sym, event_date, conf_title, max_age_days=60)
                 if sa_hit:
                     job_obj = {"id": pid, **doc}
                     sa_res = stockanalysis_transcripts.process_single_transcript(
