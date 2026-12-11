@@ -8,10 +8,12 @@ import unittest
 import urllib.error
 from unittest.mock import MagicMock, patch
 
+import ctgov_watcher
 import desk_bridge
 import gemini_client
 import import_worker
 import intraday_sentinel
+import macro_sentinel
 import monitor
 import stockanalysis_transcripts
 import webcast_pipeline
@@ -311,6 +313,112 @@ class TestWebcastSecurityAndFilters(unittest.TestCase):
         self.assertEqual(promoted, 1)
         mock_find.assert_called_once()
         mock_proc.assert_called_once()
+
+
+class TestMacroAndCtgovPhase3(unittest.TestCase):
+    def test_macro_calendar_preview_and_pulse_line(self):
+        snap = {
+            "XBI": {"symbol": "XBI", "price": 156.48, "prevClose": 164.62, "chgPct": -4.94},
+            "^TNX": {"symbol": "^TNX", "price": 4.929, "prevClose": 5.022, "chgPct": -1.85, "chgBps": -9.3},
+            "^VIX": {"symbol": "^VIX", "price": 26.23, "prevClose": 23.26, "chgPct": 12.77},
+            "SPY": {"symbol": "SPY", "price": 703.5, "prevClose": 739.18, "chgPct": -4.83},
+        }
+        pulse = macro_sentinel.format_market_pulse_line(snap)
+        self.assertIn("XBI $156.48 (-4.9%)", pulse)
+        self.assertIn("10Y 4.93% (-9.3bp)", pulse)
+
+        now_utc = datetime.datetime(2026, 12, 11, 12, 0, tzinfo=datetime.timezone.utc)
+        cal = [
+            {
+                "title": "FOMC Statement",
+                "dt_utc": now_utc + datetime.timedelta(hours=10),
+                "et_date": "2026-12-11",
+                "bj_str": "12-12 03:00",
+                "forecast": "4.25%",
+                "previous": "4.00%",
+            },
+            {
+                "title": "Core CPI m/m",
+                "dt_utc": now_utc + datetime.timedelta(hours=10),
+                "et_date": "2026-12-11",
+                "bj_str": "12-12 03:00",
+                "forecast": "0.2%",
+                "previous": "0.3%",
+            },
+        ]
+        pushed = []
+        pids = set()
+        sent = macro_sentinel.check_macro_calendar_preview(
+            cal, snap, "gtok", "ptok", pids,
+            send_pushplus_fn=lambda tok, t, h: pushed.append((t, h)),
+            now_utc=now_utc,
+        )
+        self.assertEqual(sent, 1)
+        self.assertIn("MACRO_PREV_2026-12-11", pids)
+        self.assertIn("FOMC Statement", pushed[0][1])
+
+        bea_xml = b"""<rss><channel>
+            <item><title>GDP Third Estimate</title><link>https://apps.bea.gov/1</link></item>
+            <item><title>Personal Income and Outlays (PCE)</title><link>https://apps.bea.gov/2</link></item>
+            <item><title>U.S. International Trade in Goods</title><link>https://apps.bea.gov/3</link></item>
+        </channel></rss>"""
+        bea_items = macro_sentinel._parse_rss_or_atom_items(bea_xml, "BEA")
+        self.assertEqual([x["title"] for x in bea_items], ["GDP Third Estimate", "Personal Income and Outlays (PCE)"])
+
+    def test_intraday_sentinel_beta_suppression_vs_alpha(self):
+        # XBI down -4.5%, stock down -8.2% (alpha -3.7% -> suppressed beta noise)
+        # while stock2 down -11.0% (alpha -6.5% -> triggers with XBI/10Y attribution)
+        snap = {
+            "XBI": {"symbol": "XBI", "price": 95.5, "prevClose": 100.0, "chgPct": -4.5},
+            "^TNX": {"symbol": "^TNX", "price": 4.50, "prevClose": 4.40, "chgPct": 2.27, "chgBps": 10.0},
+        }
+        q_beta = {"price": 9.18, "prevClose": 10.0, "atr14": 0.4, "vol": 300000, "avgVol": 100000.0}
+        q_alpha = {"price": 8.90, "prevClose": 10.0, "atr14": 0.4, "vol": 400000, "avgVol": 100000.0}
+
+        def fake_quote(sym):
+            return q_beta if sym == "BETA" else q_alpha
+
+        pushed = []
+        with patch.object(intraday_sentinel, "is_regular_market_hours", return_value=(True, "2026-12-11")), \
+             patch.object(intraday_sentinel, "fetch_intraday_quote_and_atr14", side_effect=fake_quote), \
+             patch.object(macro_sentinel, "fetch_macro_market_snapshot", return_value=snap):
+            res = intraday_sentinel.run_intraday_sentinel(
+                portfolio=[{"ticker": "BETA"}, {"ticker": "ALPH"}],
+                config={"PUSHPLUS_TOKEN": "tok"},
+                access_token="",
+                processed_ids=set(),
+                send_pushplus_fn=lambda tok, t, h: pushed.append((t, h)),
+                opt_interval_sec=999999,
+            )
+        self.assertEqual(len(res["triggered"]), 1)
+        self.assertIn("ALPH", res["triggered"][0]["title"])
+        self.assertIn("相对 XBI 超额", pushed[0][1])
+
+    def test_ctgov_diff_engine_precision_and_noise_filter(self):
+        base = {
+            "nctId": "NCT01234567",
+            "status": "RECRUITING",
+            "pcd": "2026-06-15",
+            "cd": "2026-12-15",
+            "enrollment": 100,
+            "primaryOutcomes": [{"measure": "Change in Hair Count at Week 13", "timeFrame": "Week 13"}],
+            "arms": ["Cohort 1: 100mg", "Placebo"],
+        }
+        # Minor <30d shift and whitespace variation should NOT trigger
+        minor = dict(base, pcd="2026-06-25", primaryOutcomes=[{"measure": "Change in  Hair Count at Week 13 ", "timeFrame": "Week 13"}])
+        self.assertEqual(ctgov_watcher.diff_trial_snapshots(base, minor), [])
+
+        # Enrollment completion + >=30d delay + >=15% enrollment change + new arm MUST trigger
+        major = dict(
+            base,
+            status="ACTIVE_NOT_RECRUITING",
+            pcd="2026-08-20",
+            enrollment=125,
+            arms=["Cohort 1: 100mg", "Cohort 2: 300mg", "Placebo"],
+        )
+        chgs = ctgov_watcher.diff_trial_snapshots(base, major)
+        fields = [c[0] for c in chgs]
+        self.assertEqual(fields, ["status", "pcd", "enrollment", "arms"])
 
 
 if __name__ == "__main__":

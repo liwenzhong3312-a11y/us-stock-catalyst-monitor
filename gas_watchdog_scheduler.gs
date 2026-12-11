@@ -101,7 +101,7 @@ function wd_readConfig_() {
     const v = String(ab[i][1] || "").trim();
     if (k) out[k] = v;
   }
-  const de = sh.getRange("D2:E10").getDisplayValues();
+  const de = sh.getRange("D2:E14").getDisplayValues();
   for (let i = 0; i < de.length; i++) {
     const k = String(de[i][0] || "").trim();
     const v = String(de[i][1] || "").trim();
@@ -490,6 +490,12 @@ function wd_sendMorningHealthBrief() {
   const headIcon = isHealthy ? "🟢" : "🚨";
   const title = headIcon + "【生科系统早安体检】" + (isHealthy ? "全部正常 · 行情至 " + pxDate : "发现异常请排查");
 
+  const macroPulse = cfg.MACRO_MARKET_PULSE || "";
+  const macroNext = cfg.MACRO_NEXT_EVENTS || "";
+  const macroItemsHtml = [];
+  if (macroPulse) macroItemsHtml.push("<li>市场水位：<b>" + macroPulse + "</b></li>");
+  if (macroNext) macroItemsHtml.push("<li>近期宏观：" + macroNext + "</li>");
+
   const html = [
     "<div style='font-family:sans-serif;line-height:1.7;font-size:14px;'>",
     "<p style='margin:0 0 6px;'><b>" + title + "</b>（" + info.bjStr + "）</p>",
@@ -497,6 +503,7 @@ function wd_sendMorningHealthBrief() {
     "<li>7×24 哨兵：过去 24h 成功 <b>" + monOk24 + "/" + monTotal24 + "</b> 轮" + (monApiOk ? "" : "（API 异常）") + "</li>",
     "<li>研究台盘后：" + syncTxt + " · 日线至 <b>" + pxDate + "</b> · 上次运行 " + (cfg.DESK_LAST_RUN_AT || "—") + "</li>",
     "<li>竞品官网/探针：<b>" + radarHp + "</b> 在线</li>",
+    macroItemsHtml.join(""),
     "</ul>",
     "<p style='font-size:12px;color:#64748b;margin-top:6px;'>💡 每日 08:30 固定发出；若某日未收到本消息即代表调度中断。<br><a href='" + WD_DESK_URL + "'>🔗 打开生科标的研究台</a></p>",
     "</div>"

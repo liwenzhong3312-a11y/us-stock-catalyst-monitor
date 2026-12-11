@@ -3478,6 +3478,22 @@ def main(duration_minutes=0):
                     )
                 except Exception as wce:
                     print(f"[WARN] Webcast queue check error: {wce}")
+            if time.time() < end_time - 180:
+                try:
+                    import ctgov_watcher
+                    with bg_worker_lock:
+                        ct_portfolio = list(portfolio)
+                    ctgov_watcher.sync_ctgov_silent_changes(
+                        access_token,
+                        config,
+                        ct_portfolio,
+                        processed_ids,
+                        send_pushplus_fn=send_pushplus,
+                        append_log_fn=append_sheet_log,
+                        deadline=end_time - 45,
+                    )
+                except Exception as cte:
+                    print(f"[WARN] ClinicalTrials.gov silent diff check error: {cte}")
 
         try:
             while time.time() < end_time:
@@ -3565,6 +3581,18 @@ def main(duration_minutes=0):
                             )
                         except Exception as ise:
                             print(f"[WARN] Intraday sentinel check skipped: {ise}")
+
+                    try:
+                        import macro_sentinel
+                        macro_sentinel.run_macro_sentinel(
+                            config,
+                            access_token,
+                            processed_ids,
+                            send_pushplus_fn=send_pushplus,
+                            append_log_fn=append_sheet_log,
+                        )
+                    except Exception as mse:
+                        print(f"[WARN] Macro sentinel check skipped: {mse}")
 
                     try:
                         import desk_bridge

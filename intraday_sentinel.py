@@ -192,6 +192,18 @@ def run_intraday_sentinel(
 
     recent_official_syms = set(s.upper() for s in (recent_official_syms or []))
     triggered = []
+    macro_snap = {}
+    try:
+        import macro_sentinel
+        macro_snap = macro_sentinel.fetch_macro_market_snapshot(timeout=5) or {}
+    except Exception:
+        macro_snap = {}
+    xbi_q = macro_snap.get("XBI") or {}
+    tnx_q = macro_snap.get("^TNX") or {}
+    xbi_chg = xbi_q.get("chgPct")
+    tnx_px = tnx_q.get("price")
+    tnx_bps = tnx_q.get("chgBps")
+
     syms = []
     seen_sym = set()
     for stock in portfolio:
@@ -224,19 +236,40 @@ def run_intraday_sentinel(
     for sym in syms:
         q, hits = sym_results.get(sym, (None, []))
 
-        # 1. 盘中无公告急涨/急跌哨兵
+        # 1. 盘中无公告急涨/急跌哨兵（叠加 XBI / 10Y 美债 Beta vs Alpha 归因降噪）
         if q and q["prevClose"] > 0:
             diff = q["price"] - q["prevClose"]
             chg_pct = diff / q["prevClose"] * 100.0
             atr_hit = q["atr14"] > 0 and abs(diff) >= 2.5 * q["atr14"] and abs(chg_pct) >= 5.0
             pct_hit = abs(chg_pct) >= 8.0
-            if (pct_hit or atr_hit) and sym not in recent_official_syms:
+            alpha_pct = (chg_pct - float(xbi_chg)) if xbi_chg is not None else None
+            beta_suppressed = False
+            if (
+                xbi_chg is not None
+                and abs(float(xbi_chg)) >= 3.0
+                and (chg_pct * float(xbi_chg) > 0)
+                and alpha_pct is not None
+                and abs(alpha_pct) < 5.5
+                and abs(chg_pct) < 12.0
+            ):
+                beta_suppressed = True
+            if (pct_hit or atr_hit) and not beta_suppressed and sym not in recent_official_syms:
                 dir_tag = "UP" if chg_pct >= 0 else "DN"
                 ev_id = f"intraday_px_{sym}_{et_date}_{dir_tag}"
                 if ev_id not in processed_ids:
                     dir_cn = "急涨" if chg_pct >= 0 else "急跌"
                     vol_mult = (q["vol"] / q["avgVol"]) if q["avgVol"] > 0 else 1.0
                     atr_str = f"<b>{(abs(diff) / q['atr14']):.1f}× ATR14</b>" if q["atr14"] > 0 else "<b>N/A</b>"
+                    macro_cmp_parts = []
+                    if xbi_chg is not None and alpha_pct is not None:
+                        macro_cmp_parts.append(f"XBI {float(xbi_chg):+.1f}%（相对 XBI 超额 <b>{alpha_pct:+.1f}%</b>）")
+                    if tnx_px is not None:
+                        bps_txt = f" ({float(tnx_bps):+.1f}bp)" if tnx_bps is not None else ""
+                        macro_cmp_parts.append(f"10Y 美债 {float(tnx_px):.2f}%{bps_txt}")
+                    macro_cmp_html = (
+                        f"<br>大盘归因：{' ｜ '.join(macro_cmp_parts)}"
+                        if macro_cmp_parts else ""
+                    )
                     bj_now = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=8)).strftime("%Y-%m-%d %H:%M")
                     p_title = f"⚡【盘中异动】{sym} 无公告{dir_cn} {abs(chg_pct):.1f}%（现价 ${q['price']:.2f}）"
                     p_html = (
@@ -244,7 +277,7 @@ def run_intraday_sentinel(
                         f"<p style='margin:0 0 6px;'><b>{html.escape(p_title)}</b></p>"
                         f"<p style='font-size:12.5px;color:#475569;margin:0 0 8px;'>🕒 发布时间：{bj_now} 北京时间 ｜ 📡 信源：Yahoo Finance 实时行情</p>"
                         f"<p>前收：<b>${q['prevClose']:.2f}</b> → 盘中：<b>${q['price']:.2f}</b>（{chg_pct:+.1f}%）<br>"
-                        f"波动幅度约 {atr_str}，当前成交量 {q['vol']:,} 股（约 {vol_mult:.1f}× 日均）。</p>"
+                        f"波动幅度约 {atr_str}，当前成交量 {q['vol']:,} 股（约 {vol_mult:.1f}× 日均）。{macro_cmp_html}</p>"
                         f"<p style='background:#fef2f2;border-left:3px solid #dc2626;padding:8px 10px;'>"
                         f"💡 <b>交易提示：</b>当前未监测到今日官方公告，属盘中突发异动。请立即排查官网 IR、SEC 8-K、同靶点竞品快讯与期权盘面，警惕消息提前走漏，切忌盲目反向抄底或止损。</p>"
                         f"</div>"
