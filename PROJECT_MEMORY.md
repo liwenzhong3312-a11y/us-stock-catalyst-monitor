@@ -18,9 +18,12 @@
 - `87170c8`：全仓体检与核心加固（统一线程安全 `gemini_client.py`、接入 `import_worker.py`、清理废弃脚本、加固看门狗与核心回归测试）。
 - `57aadd0`：StockAnalysis 实录 60 天回溯上限与云盘先查去重；Webcast 优先走云盘已有文件与 StockAnalysis 免费实录。
 - `f0a99c8`：Phase 3 落地（`macro_sentinel.py` 宏观利率总开关 + `intraday_sentinel.py` XBI/10Y Beta/Alpha 归因降噪 + `ctgov_watcher.py` CT.gov 5 字段静默变更抢跑雷达 + 看门狗早安简报宏观字段）。
+- `9ac4aa6`：跨对话 `.md` 自动同步机制上线（修复 `.agents/rules/project-context.md` `trigger: always_on` 并内联 `PROJECT_MEMORY.md`，更新 `AGENTS.md` 跨仓库总账本）。
+- **交易纪律引擎落地（`trade_advisor.py`）**：100% 云端 GitHub Actions 运行的确定性风控与做 T 引擎上线并接入 `monitor.py`，覆盖 NYSE 休市日历、盘前 `08:40–09:28 ET` 行动卡与盘中 `09:35–15:55 ET` 4 类纪律哨兵（`BREAK_20D_LOW` / `T_SELL_ZONE` / `T_BUY_ZONE` / `TREND_RECLAIM`），21 项单元测试与 5 只实盘 `--dry-run` 验证通过。
 
-## 四、待推进下一阶段（等待用户确认后开工）
-- **`trade_advisor.py`（100% 云端 GitHub Actions 运行，无需电脑开机）**：直接读取已同步的 IBKR `Portfolio!E:F` 实盘持仓与成本，基于确定性 Python 硬规则每日美东 `08:45 ET` 推送盘前行动卡，并在盘中触及趋势破坏、下跌补仓红线或做 T 上下沿时发送微信纪律提醒。
+## 四、后续可选演进方向
+- 若手机端尚未开通 Antigravity Remote Agents（无 `Remote` 云端入口），可在《生科标的研究台》网页端补充轻量移动问答入口（Python 硬规则计算数值 + 云端大模型做定性解读），无需电脑常驻开机。
+- 如需接入 IBKR 官方 MCP（`https://api.ibkr.com/v1/api/mcp-public`）实现云端/对话中直接查询或草拟预备单（人工 Review & Approve），可按需接入。
 
 ---
 *最后同步时间：2026-12-11 ｜ 维护规则：所有跨仓库配置、持仓同步方案、新增模块或策略红线变更后，均须更新本账本并推送至 `main`。*

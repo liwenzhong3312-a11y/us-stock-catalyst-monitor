@@ -16,6 +16,7 @@ import intraday_sentinel
 import macro_sentinel
 import monitor
 import stockanalysis_transcripts
+import trade_advisor
 import webcast_pipeline
 
 
@@ -419,6 +420,236 @@ class TestMacroAndCtgovPhase3(unittest.TestCase):
         chgs = ctgov_watcher.diff_trial_snapshots(base, major)
         fields = [c[0] for c in chgs]
         self.assertEqual(fields, ["status", "pcd", "enrollment", "arms"])
+
+
+class TestTradeAdvisorRules(unittest.TestCase):
+    def test_parse_ibkr_position_and_filter_watchlist(self):
+        arwr = trade_advisor.parse_ibkr_position({
+            "ticker": "arwr",
+            "company_clean": "Arrowhead",
+            "avg_cost": "70.52",
+            "pos_note": "IBKR实盘 80股 (8.4%)",
+        })
+        self.assertTrue(arwr["is_holding"])
+        self.assertEqual(arwr["ticker"], "ARWR")
+        self.assertAlmostEqual(arwr["avg_cost"], 70.52)
+        self.assertAlmostEqual(arwr["shares"], 80.0)
+        self.assertAlmostEqual(arwr["weight_pct"], 8.4)
+
+        absi = trade_advisor.parse_ibkr_position({
+            "ticker": "ABSI",
+            "avg_cost": "$9.4",
+            "pos_note": "IBKR实盘 1,200股 (27.1%)",
+        })
+        self.assertTrue(absi["is_holding"])
+        self.assertAlmostEqual(absi["shares"], 1200.0)
+        self.assertAlmostEqual(absi["weight_pct"], 27.1)
+
+        mane = trade_advisor.parse_ibkr_position({
+            "ticker": "MANE",
+            "avg_cost": "未设置",
+            "pos_note": "核心关注",
+        })
+        self.assertFalse(mane["is_holding"])
+
+        pbls = trade_advisor.parse_ibkr_position({
+            "ticker": "PBLS",
+            "avg_cost": "未设置",
+            "pos_note": "核心跟踪 (云盘自动同步)",
+        })
+        self.assertFalse(pbls["is_holding"])
+
+    def test_downtrend_blocks_averaging_down_and_never_triggers_buy(self):
+        pos = trade_advisor.parse_ibkr_position({
+            "ticker": "ARWR",
+            "company_clean": "Arrowhead",
+            "avg_cost": "70.52",
+            "pos_note": "IBKR实盘 80股 (8.4%)",
+        })
+        # Deep downtrend: price below MA20 & MA50, 60d drawdown -48%, breaking below low20
+        tech_closed = {
+            "price": 46.50,
+            "prev_close": 48.60,
+            "premarket_price": None,
+            "premarket_chg_pct": None,
+            "sma20": 54.00,
+            "sma50": 62.00,
+            "ma20_slope_5d_pct": -3.2,
+            "atr14": 2.40,
+            "atr14_pct": 5.16,
+            "high20": 58.00,
+            "low20": 47.00,
+            "high60": 90.00,
+            "low60": 41.20,
+            "drawdown_60d_pct": -48.3,
+            "rsi14": 31.0,
+        }
+        plan = trade_advisor.evaluate_holding_rules(pos, tech_closed, max_single_weight_pct=25.0)
+        self.assertEqual(plan["regime"], "DEEP_DOWNTREND")
+        self.assertFalse(plan["add_allowed"])
+        self.assertIsNone(plan["buy_zone"])
+        self.assertEqual(plan["mode"], "REVERSE_T_OR_TRIM")
+
+        # Even on a -4.3% crash below low20, must trigger BREAK_20D_LOW and NEVER T_BUY_ZONE
+        hits = trade_advisor.evaluate_intraday_triggers(plan, tech_closed, macro_snap={})
+        kinds = [h["kind"] for h in hits]
+        self.assertIn("BREAK_20D_LOW", kinds)
+        self.assertNotIn("T_BUY_ZONE", kinds)
+
+    def test_overweight_position_forces_trim_and_blocks_buy(self):
+        pos = trade_advisor.parse_ibkr_position({
+            "ticker": "KRYS",
+            "company_clean": "Krystal Biotech",
+            "avg_cost": "294.99",
+            "pos_note": "IBKR实盘 40股 (30.6%)",
+        })
+        tech = {
+            "price": 318.00,
+            "prev_close": 305.00,
+            "premarket_price": None,
+            "premarket_chg_pct": None,
+            "sma20": 295.00,
+            "sma50": 280.00,
+            "ma20_slope_5d_pct": 1.8,
+            "atr14": 10.00,
+            "atr14_pct": 3.14,
+            "high20": 320.00,
+            "low20": 285.00,
+            "high60": 325.00,
+            "low60": 260.00,
+            "drawdown_60d_pct": -2.2,
+            "rsi14": 64.0,
+        }
+        plan = trade_advisor.evaluate_holding_rules(pos, tech, max_single_weight_pct=25.0)
+        self.assertEqual(plan["regime"], "UPTREND")
+        self.assertTrue(plan["overweight"])
+        self.assertGreater(plan["trim_shares"], 0)
+        self.assertFalse(plan["add_allowed"])
+        self.assertIsNone(plan["buy_zone"])
+
+        hits = trade_advisor.evaluate_intraday_triggers(plan, tech)
+        kinds = [h["kind"] for h in hits]
+        self.assertIn("T_SELL_ZONE", kinds)
+        self.assertNotIn("T_BUY_ZONE", kinds)
+
+    def test_uptrend_light_position_bidirectional_t_and_official_news_guard(self):
+        pos = trade_advisor.parse_ibkr_position({
+            "ticker": "ABCL",
+            "company_clean": "AbCellera",
+            "avg_cost": "10.00",
+            "pos_note": "IBKR实盘 350股 (10.0%)",
+        })
+        tech_pullback = {
+            "price": 11.40,
+            "prev_close": 11.90,  # -4.2% pullback, still well above low20=10.60
+            "premarket_price": None,
+            "premarket_chg_pct": None,
+            "sma20": 11.20,
+            "sma50": 10.50,
+            "ma20_slope_5d_pct": 2.0,
+            "atr14": 0.50,
+            "atr14_pct": 4.39,
+            "high20": 12.60,
+            "low20": 10.60,
+            "high60": 13.00,
+            "low60": 9.80,
+            "drawdown_60d_pct": -12.3,
+            "rsi14": 52.0,
+        }
+        plan = trade_advisor.evaluate_holding_rules(pos, tech_pullback, max_single_weight_pct=25.0)
+        self.assertEqual(plan["regime"], "UPTREND")
+        self.assertTrue(plan["add_allowed"])
+        self.assertIsNotNone(plan["buy_zone"])
+        self.assertIsNotNone(plan["sell_zone"])
+
+        # Without official announcement today -> triggers T_BUY_ZONE
+        hits_clean = trade_advisor.evaluate_intraday_triggers(plan, tech_pullback, recent_official_syms=set())
+        self.assertIn("T_BUY_ZONE", [h["kind"] for h in hits_clean])
+
+        # With official announcement today -> MUST block T_BUY_ZONE to avoid catching falling knife
+        hits_official = trade_advisor.evaluate_intraday_triggers(plan, tech_pullback, recent_official_syms={"ABCL"})
+        self.assertNotIn("T_BUY_ZONE", [h["kind"] for h in hits_official])
+
+    def test_premarket_window_nyse_holiday_and_dedup(self):
+        # 2026-12-11 is Friday (EST = UTC-5): 08:45 EST = 13:45 UTC -> True
+        fri_pre = datetime.datetime(2026, 12, 11, 13, 45, tzinfo=datetime.timezone.utc)
+        in_win, et_d = trade_advisor.is_premarket_card_window(fri_pre)
+        self.assertTrue(in_win)
+        self.assertEqual(et_d, "2026-12-11")
+
+        # Weekend -> False
+        sat_pre = datetime.datetime(2026, 12, 12, 13, 45, tzinfo=datetime.timezone.utc)
+        self.assertFalse(trade_advisor.is_premarket_card_window(sat_pre)[0])
+
+        # NYSE Holidays: Thanksgiving 2026-11-26, Good Friday 2026-04-03, Christmas 2026-12-25 -> False
+        thanksgiving = datetime.datetime(2026, 11, 26, 13, 45, tzinfo=datetime.timezone.utc)
+        good_friday = datetime.datetime(2026, 4, 3, 12, 45, tzinfo=datetime.timezone.utc)  # EDT UTC-4 -> 08:45 ET
+        christmas = datetime.datetime(2026, 12, 25, 13, 45, tzinfo=datetime.timezone.utc)
+        self.assertFalse(trade_advisor.is_premarket_card_window(thanksgiving)[0])
+        self.assertFalse(trade_advisor.is_premarket_card_window(good_friday)[0])
+        self.assertFalse(trade_advisor.is_premarket_card_window(christmas)[0])
+
+        # Dedup check on maybe_send_premarket_action_card
+        pos = trade_advisor.parse_ibkr_position({
+            "ticker": "MSLE",
+            "avg_cost": "6.64",
+            "pos_note": "IBKR实盘 800股 (11.5%)",
+        })
+        tech = {
+            "price": 6.80, "prev_close": 6.75, "premarket_price": None, "premarket_chg_pct": None,
+            "sma20": 6.60, "sma50": 6.40, "ma20_slope_5d_pct": 1.0, "atr14": 0.30, "atr14_pct": 4.4,
+            "high20": 7.10, "low20": 6.20, "high60": 7.50, "low60": 5.80, "drawdown_60d_pct": -9.3, "rsi14": 54.0,
+        }
+        plan = trade_advisor.evaluate_holding_rules(pos, tech)
+        pushed = []
+        pids = set()
+        s1 = trade_advisor.maybe_send_premarket_action_card(
+            [plan], "2026-12-11", {}, "", "ptok", pids,
+            send_pushplus_fn=lambda tok, t, b: pushed.append(t),
+        )
+        s2 = trade_advisor.maybe_send_premarket_action_card(
+            [plan], "2026-12-11", {}, "", "ptok", pids,
+            send_pushplus_fn=lambda tok, t, b: pushed.append(t),
+        )
+        self.assertEqual(s1, 1)
+        self.assertEqual(s2, 0)
+        self.assertEqual(len(pushed), 1)
+        self.assertIn("TRADE_PREMARKET_2026-12-11", pids)
+
+    def test_intraday_reclaim_and_beta_suppression_on_break_low(self):
+        pos = trade_advisor.parse_ibkr_position({
+            "ticker": "ARWR",
+            "avg_cost": "70.52",
+            "pos_note": "IBKR实盘 80股 (8.4%)",
+        })
+        tech_reclaim = {
+            "price": 51.00,
+            "prev_close": 48.00,  # prev < sma20=50.0, now >= sma20 * 1.015 = 50.75, +6.25%
+            "premarket_price": None,
+            "premarket_chg_pct": None,
+            "sma20": 50.00,
+            "sma50": 58.00,
+            "ma20_slope_5d_pct": -1.5,
+            "atr14": 2.20,
+            "atr14_pct": 4.3,
+            "high20": 55.00,
+            "low20": 45.00,
+            "high60": 80.00,
+            "low60": 42.00,
+            "drawdown_60d_pct": -36.2,
+            "rsi14": 48.0,
+        }
+        plan_rec = trade_advisor.evaluate_holding_rules(pos, tech_reclaim)
+        hits_rec = trade_advisor.evaluate_intraday_triggers(plan_rec, tech_reclaim)
+        self.assertIn("TREND_RECLAIM", [h["kind"] for h in hits_rec])
+
+        # XBI plunges -3.8%, stock drops -3.5% just below low20 (alpha +0.3%, milder than -5%) -> beta noise suppressed
+        tech_beta_drop = dict(tech_reclaim, price=44.60, prev_close=46.22, low20=45.00)
+        plan_drop = trade_advisor.evaluate_holding_rules(pos, tech_beta_drop)
+        hits_suppressed = trade_advisor.evaluate_intraday_triggers(
+            plan_drop, tech_beta_drop, macro_snap={"XBI": {"chgPct": -3.8}}
+        )
+        self.assertNotIn("BREAK_20D_LOW", [h["kind"] for h in hits_suppressed])
 
 
 if __name__ == "__main__":

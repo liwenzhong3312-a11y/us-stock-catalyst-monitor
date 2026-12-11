@@ -43,6 +43,9 @@
 - **宏观利率总开关 (`macro_sentinel.py`)**：
   - 实时监测 `XBI` / `^TNX` (10Y美债) / `^VIX` / `SPY` 水位并写入 `Config!D8:E9` 供看门狗早安简报展示；
   - 盯死 FOMC / Powell / CPI / Core PCE / 非农 (NFP) / 失业率 / PPI / GDP：提前 4–28 小时发送合并预告（含预期与前值），落地后直连美联储 / BLS / BEA 官方发布源生成 ≤220 字高久期生科快评，并在盘中 `|10Y| >= 12bp` 或 `|XBI| >= 3.5%` 时发系统风向提示。
+- **确定性交易风控与做 T 纪律引擎 (`trade_advisor.py`)**：
+  - 直接读取 IBKR 已同步至 `Portfolio!E:F` 的实盘均价、股数与仓位权重，纯 Python 硬规则计算 MA20/MA50 趋势闸门、下跌通道禁左侧补仓、单票仓位上限（默认 `25%`，可在 `Config!TRADE_MAX_SINGLE_WEIGHT_PCT` 覆盖）与 14 日内二元催化剂禁加仓护栏；
+  - 在 NYSE 交易日美东盘前（`08:40–09:28 ET`）推送当日实盘行动卡（按风险优先级排序并附隔夜做 T 铁律），盘中（`09:35–15:55 ET`）实时盯防 `BREAK_20D_LOW`、`T_SELL_ZONE`、`T_BUY_ZONE`、`TREND_RECLAIM` 4 类纪律信号。
 - **ClinicalTrials.gov 静默变更抢跑雷达 (`ctgov_watcher.py`)**：
   - 每 12 小时自动抓取持仓 + 竞品雷达对应的 `NCT` 试验快照存至 Firestore `macro/ctgov_snapshots`，对招募状态（如 `RECRUITING -> ACTIVE_NOT_RECRUITING`）、预计完成日（≥30 天）、样本量（≥15%）、主要终点与剂量队列 5 个硬字段做低噪 Diff（首次建档不报警），一旦发生实质变更立刻推送微信并写入研究台 `alerts`。
 - **同靶点动态竞品雷达 (`macro/catalyst_radars`)**：

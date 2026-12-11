@@ -3595,6 +3595,20 @@ def main(duration_minutes=0):
                         print(f"[WARN] Macro sentinel check skipped: {mse}")
 
                     try:
+                        import trade_advisor
+                        trade_advisor.run_trade_advisor(
+                            cur_portfolio,
+                            config,
+                            access_token,
+                            processed_ids,
+                            send_pushplus_fn=send_pushplus,
+                            append_log_fn=append_sheet_log,
+                            recent_official_syms=recent_official_syms,
+                        )
+                    except Exception as tae:
+                        print(f"[WARN] Trade advisor check skipped: {tae}")
+
+                    try:
                         import desk_bridge
                         desk_bridge.record_ir_heartbeat([s.get("ticker") for s in cur_portfolio if s.get("ticker")])
                     except Exception as hbe:
@@ -3678,6 +3692,19 @@ def main(duration_minutes=0):
         )
     except Exception as is_err:
         print(f"[WARN] Single-pass intraday sentinel skipped: {is_err}")
+    try:
+        import trade_advisor
+        trade_advisor.run_trade_advisor(
+            portfolio,
+            config,
+            access_token,
+            processed_ids,
+            send_pushplus_fn=send_pushplus,
+            append_log_fn=append_sheet_log,
+            recent_official_syms=off_syms,
+        )
+    except Exception as tae:
+        print(f"[WARN] Single-pass trade advisor skipped: {tae}")
     try:
         import desk_bridge
         desk_bridge.flush_async_tasks(timeout=20)
