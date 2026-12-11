@@ -15,6 +15,7 @@ StockAnalysis.com 官方文字实录自动抓取、双语 PDF 精译与研究台
 """
 
 import datetime
+import hashlib
 import html as html_lib
 import json
 import os
@@ -214,8 +215,10 @@ def find_matching_transcript(ticker, event_date="", conf_title="", max_age_days=
                     return it
         elif kw_tokens and any(k in tit or k in slug for k in kw_tokens):
             if re.match(r"^\d{4}-\d{2}-\d{2}$", dt_str):
-                it_dt = datetime.datetime.strptime(dt_str, "%Y-%m-%d")
-                if (datetime.datetime.now() - it_dt).days <= max_age_days:
+                it_dt = datetime.datetime.strptime(dt_str, "%Y-%m-%d").replace(tzinfo=datetime.timezone.utc)
+                now_utc = datetime.datetime.now(datetime.timezone.utc)
+                age_days = (now_utc - it_dt).days
+                if 0 <= age_days <= max_age_days:
                     return it
     return None
 
@@ -275,7 +278,8 @@ def process_single_transcript(
     # 创建或复用 Firestore proposals 文档，确保 extract_desk_proposal_items 产出全部归档并更新 session
     local_job = job_doc
     if local_job is None and desk_bridge.is_enabled():
-        safe_pid = re.sub(r"[^a-z0-9_]", "_", f"sa_{sym.lower()}_{slug[:32]}")
+        slug_hash = hashlib.sha1(slug.encode("utf-8")).hexdigest()[:8]
+        safe_pid = re.sub(r"[^a-z0-9_]", "_", f"sa_{sym.lower()}_{slug[:28]}_{slug_hash}")
         existing_job = None
         try:
             existing_job = desk_bridge.get_doc("proposals", safe_pid, timeout=6)
@@ -389,10 +393,13 @@ def sync_stockanalysis_transcripts(
             uniq_stocks.append(s)
 
     processed = 0
+    completed_full_scan = True
     for stock in uniq_stocks:
         if processed >= max_items:
+            completed_full_scan = False
             break
         if deadline and deadline - time.time() < 120:
+            completed_full_scan = False
             break
         sym = str(stock["ticker"]).upper().strip()
         try:
@@ -404,8 +411,10 @@ def sync_stockanalysis_transcripts(
 
         for it in items[:8]:
             if processed >= max_items:
+                completed_full_scan = False
                 break
             if deadline and deadline - time.time() < 120:
+                completed_full_scan = False
                 break
             slug = str(it.get("detailSlug") or "").strip()
             dt_str = str(it.get("eventDate") or "")[:10]
@@ -416,8 +425,10 @@ def sync_stockanalysis_transcripts(
                 continue
 
             # 若同名 sa_ 提案已存在，则标记 seen 跳过
-            safe_pid = re.sub(r"[^a-z0-9_]", "_", f"sa_{sym.lower()}_{slug[:32]}")
-            if safe_pid in existing_props:
+            slug_hash = hashlib.sha1(slug.encode("utf-8")).hexdigest()[:8]
+            safe_pid = re.sub(r"[^a-z0-9_]", "_", f"sa_{sym.lower()}_{slug[:28]}_{slug_hash}")
+            legacy_pid = re.sub(r"[^a-z0-9_]", "_", f"sa_{sym.lower()}_{slug[:32]}")
+            if safe_pid in existing_props or legacy_pid in existing_props:
                 seen_slugs.add(key)
                 continue
 
@@ -460,14 +471,15 @@ def sync_stockanalysis_transcripts(
 
     if desk_bridge.is_enabled():
         try:
+            watcher_patch = {"seenSlugs": list(seen_slugs)[-500:]}
+            if completed_full_scan:
+                watcher_patch["updatedAt"] = now_utc.isoformat()
             desk_bridge.patch_doc(
                 "macro",
                 "transcript_watcher",
-                {
-                    "updatedAt": now_utc.isoformat(),
-                    "seenSlugs": list(seen_slugs)[-500:],
-                },
+                watcher_patch,
                 timeout=8,
+                update_mask=list(watcher_patch.keys()),
             )
         except Exception as we:
             print(f"[WARN] Failed updating macro/transcript_watcher: {we}")

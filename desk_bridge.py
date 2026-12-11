@@ -20,10 +20,12 @@ import math
 import os
 import re
 import socket
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 
 PROJECT_ID = os.environ.get("FIREBASE_PROJECT_ID") or "biotech-desk-neo664"
 DATABASE_ID = "(default)"
@@ -31,14 +33,26 @@ SPREADSHEET_ID = os.environ.get(
     "SPREADSHEET_ID", "1pIKfEy9UNPs32W5gBFJu3N5doqU-SKCvIBDjX-TMwGQ"
 )
 
+_CACHE_LOCK = threading.RLock()
 _TOKEN_CACHE = {"token": "", "exp": 0.0}
 _TICKER_CACHE = {"ts": 0.0, "docs": {}, "comp_map": {}}
 _BENCH_CACHE = {"ts": 0.0, "docs": {}}
 _RADAR_CACHE = {"ts": 0.0, "doc": None}
 _IR_HB_DATE = ""
+_ASYNC_EXECUTOR = None
+_ASYNC_FUTURES = []
+_COMP_STOPWORDS = frozenset({
+    "INC", "LTD", "CORP", "CO", "PLC", "LLC", "LP", "NV", "SA", "AG", "AB",
+    "PHARMA", "PHARMACEUTICAL", "PHARMACEUTICALS", "THERAPEUTICS", "BIOSCIENCES",
+    "BIOTECH", "BIOTECHNOLOGY", "BIOPHARMA", "BIO", "MED", "MEDICAL", "MEDICINE",
+    "RNA", "DNA", "LAB", "LABS", "NEW", "ONE", "DRUG", "DRUGS", "GENE", "GENES",
+    "CELL", "CELLS", "PHASE", "TRIAL", "TRIALS", "STUDY", "GROUP", "HOLDINGS",
+})
 
 
 def _ensure_local_proxy():
+    if os.environ.get("ENABLE_LOCAL_PROXY") != "1":
+        return
     if "HTTPS_PROXY" not in os.environ and "https_proxy" not in os.environ:
         try:
             with socket.create_connection(("127.0.0.1", 20808), timeout=0.3):
@@ -69,8 +83,9 @@ def is_enabled():
 
 def get_firestore_token(timeout=8):
     now = time.time()
-    if _TOKEN_CACHE["token"] and now < _TOKEN_CACHE["exp"] - 120:
-        return _TOKEN_CACHE["token"]
+    with _CACHE_LOCK:
+        if _TOKEN_CACHE["token"] and now < _TOKEN_CACHE["exp"] - 120:
+            return _TOKEN_CACHE["token"]
 
     _ensure_local_proxy()
     creds = _load_oauth_creds()
@@ -87,18 +102,31 @@ def get_firestore_token(timeout=8):
         tok = payload.get("access_token") or ""
         if not tok:
             raise RuntimeError("OAuth2 refresh returned empty access_token")
-        _TOKEN_CACHE["token"] = tok
-        _TOKEN_CACHE["exp"] = now + float(payload.get("expires_in", 3600))
+        with _CACHE_LOCK:
+            _TOKEN_CACHE["token"] = tok
+            _TOKEN_CACHE["exp"] = now + float(payload.get("expires_in", 3600))
         return tok
 
     cfg_path = os.path.expanduser("~/.config/configstore/firebase-tools.json")
     if os.path.isfile(cfg_path):
         with open(cfg_path, "r", encoding="utf-8") as f:
             cfg = json.load(f)
-        tok = (cfg.get("tokens") or {}).get("access_token") or ""
+        tokens_obj = cfg.get("tokens") or {}
+        tok = tokens_obj.get("access_token") or ""
+        exp_raw = tokens_obj.get("expires_at")
+        exp_ts = None
+        if exp_raw:
+            try:
+                exp_num = float(exp_raw)
+                exp_ts = exp_num / 1000.0 if exp_num > 1e12 else exp_num
+            except Exception:
+                exp_ts = None
+        if exp_ts is not None and now >= exp_ts - 60:
+            raise RuntimeError("Local firebase-tools.json access_token expired; run 'firebase login'")
         if tok:
-            _TOKEN_CACHE["token"] = tok
-            _TOKEN_CACHE["exp"] = now + 1800
+            with _CACHE_LOCK:
+                _TOKEN_CACHE["token"] = tok
+                _TOKEN_CACHE["exp"] = exp_ts if exp_ts is not None else (now + 300)
             return tok
 
     raise RuntimeError("No Firebase OAuth credentials available")
@@ -153,44 +181,117 @@ def _fs_base_url():
 
 
 def _fs_request(url, method="GET", body=None, timeout=8):
-    tok = get_firestore_token(timeout=timeout)
-    headers = {"Authorization": f"Bearer {tok}"}
-    if body is not None:
-        headers["Content-Type"] = "application/json"
-    req = urllib.request.Request(url, data=body, method=method, headers=headers)
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return resp.status, resp.read().decode("utf-8")
-    except urllib.error.HTTPError as e:
-        if e.code == 401 and _load_oauth_creds():
-            _TOKEN_CACHE["token"] = ""
-            _TOKEN_CACHE["exp"] = 0.0
-            tok2 = get_firestore_token(timeout=timeout)
-            headers["Authorization"] = f"Bearer {tok2}"
-            req2 = urllib.request.Request(url, data=body, method=method, headers=headers)
-            with urllib.request.urlopen(req2, timeout=timeout) as resp2:
-                return resp2.status, resp2.read().decode("utf-8")
-        raise
+    last_err = None
+    for attempt in range(3):
+        tok = get_firestore_token(timeout=timeout)
+        headers = {"Authorization": f"Bearer {tok}"}
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+        req = urllib.request.Request(url, data=body, method=method, headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return resp.status, resp.read().decode("utf-8")
+        except urllib.error.HTTPError as e:
+            last_err = e
+            if e.code == 401 and _load_oauth_creds() and attempt == 0:
+                with _CACHE_LOCK:
+                    _TOKEN_CACHE["token"] = ""
+                    _TOKEN_CACHE["exp"] = 0.0
+                continue
+            if e.code in (429, 500, 502, 503, 504) and attempt < 2:
+                time.sleep(0.5 * (2 ** attempt))
+                continue
+            raise
+        except Exception as e:
+            last_err = e
+            if attempt < 2:
+                time.sleep(0.5 * (2 ** attempt))
+                continue
+            raise
+    raise last_err
 
 
-def get_doc(col, doc_id, timeout=8):
+def get_doc_with_meta(col, doc_id, timeout=8):
     url = f"{_fs_base_url()}/{urllib.parse.quote(col)}/{urllib.parse.quote(doc_id)}"
     try:
         _, raw = _fs_request(url, timeout=timeout)
         item = json.loads(raw)
         fields = item.get("fields") or {}
-        return {k: from_fs_val(v) for k, v in fields.items()}
+        return {k: from_fs_val(v) for k, v in fields.items()}, item.get("updateTime") or ""
     except urllib.error.HTTPError as e:
         if e.code == 404:
-            return None
+            return None, ""
         raise
 
 
-def patch_doc(col, doc_id, data, timeout=8):
-    url = f"{_fs_base_url()}/{urllib.parse.quote(col)}/{urllib.parse.quote(doc_id)}"
-    body = json.dumps({"fields": {str(k): to_fs_val(v) for k, v in data.items()}}, ensure_ascii=False).encode("utf-8")
+def get_doc(col, doc_id, timeout=8):
+    doc, _ = get_doc_with_meta(col, doc_id, timeout=timeout)
+    return doc
+
+
+def patch_doc(col, doc_id, data, timeout=8, update_mask=None, expected_update_time=None):
+    base_url = f"{_fs_base_url()}/{urllib.parse.quote(col)}/{urllib.parse.quote(doc_id)}"
+    qs_parts = []
+    if update_mask:
+        mask_fields = [str(f) for f in update_mask if str(f)]
+        payload_data = {k: data[k] for k in mask_fields if k in data}
+        for mf in mask_fields:
+            qs_parts.append(("updateMask.fieldPaths", mf))
+    else:
+        payload_data = data
+    if expected_update_time:
+        qs_parts.append(("currentDocument.updateTime", str(expected_update_time)))
+    url = base_url + (("?" + urllib.parse.urlencode(qs_parts)) if qs_parts else "")
+    body = json.dumps({"fields": {str(k): to_fs_val(v) for k, v in payload_data.items()}}, ensure_ascii=False).encode("utf-8")
     status, _ = _fs_request(url, method="PATCH", body=body, timeout=timeout)
     return status
+
+
+def query_proposals_by_status(statuses, timeout=10):
+    """使用 Firestore :runQuery 按状态精准查询 proposals，失败时优雅降级为 list_collection。"""
+    st_list = [str(s) for s in (statuses or []) if str(s)]
+    if not st_list:
+        return list_collection("proposals", timeout=timeout)
+    if len(st_list) == 1:
+        where = {
+            "fieldFilter": {
+                "field": {"fieldPath": "status"},
+                "op": "EQUAL",
+                "value": {"stringValue": st_list[0]},
+            }
+        }
+    else:
+        where = {
+            "fieldFilter": {
+                "field": {"fieldPath": "status"},
+                "op": "IN",
+                "value": {"arrayValue": {"values": [{"stringValue": s} for s in st_list]}},
+            }
+        }
+    q_url = f"{_fs_base_url()}:runQuery"
+    q_body = json.dumps({
+        "structuredQuery": {
+            "from": [{"collectionId": "proposals"}],
+            "where": where,
+        }
+    }, ensure_ascii=False).encode("utf-8")
+    try:
+        _, raw = _fs_request(q_url, method="POST", body=q_body, timeout=timeout)
+        rows = json.loads(raw) or []
+        docs = {}
+        for row in rows:
+            item = row.get("document")
+            if not item or not item.get("name"):
+                continue
+            doc_id = item["name"].rsplit("/", 1)[-1]
+            fields = item.get("fields") or {}
+            docs[doc_id] = {k: from_fs_val(v) for k, v in fields.items()}
+        return docs
+    except Exception as qe:
+        print(f"[WARN] Firestore runQuery proposals failed ({qe}), falling back to list_collection")
+        all_docs = list_collection("proposals", timeout=timeout)
+        st_set = set(st_list)
+        return {pid: d for pid, d in all_docs.items() if d.get("status") in st_set}
 
 
 def delete_doc(col, doc_id, timeout=8):
@@ -219,8 +320,9 @@ def list_collection(col, timeout=8):
 
 def _refresh_caches(force=False, timeout=4):
     now = time.time()
-    if not force and _TICKER_CACHE["docs"] and now - _TICKER_CACHE["ts"] < 600:
-        return _TICKER_CACHE["docs"], _TICKER_CACHE["comp_map"]
+    with _CACHE_LOCK:
+        if not force and _TICKER_CACHE["docs"] and now - _TICKER_CACHE["ts"] < 600:
+            return dict(_TICKER_CACHE["docs"]), dict(_TICKER_CACHE["comp_map"])
     docs = list_collection("tickers", timeout=timeout)
     comp_map = {}
     for sym, t_doc in docs.items():
@@ -232,7 +334,7 @@ def _refresh_caches(force=False, timeout=4):
                     continue
                 for part in re.split(r"[,;/()（）\s]+", kw):
                     p = part.strip().upper()
-                    if len(p) >= 3 and p not in ("INC", "LTD", "CORP", "PHARMA", "THERAPEUTICS", "BIOSCIENCES"):
+                    if len(p) >= 4 and p not in _COMP_STOPWORDS:
                         comp_map.setdefault(p, set()).add(sym)
     # Explicit well-known RNAi/biotech competitor ticker links
     comp_map.setdefault("WVE", set()).add("ARWR")
@@ -240,10 +342,15 @@ def _refresh_caches(force=False, timeout=4):
     comp_map.setdefault("IONS", set()).add("ARWR")
     comp_map.setdefault("IONIS", set()).add("ARWR")
     comp_map.setdefault("VDPHL01", set()).add("ABSI")
-    _TICKER_CACHE["ts"] = now
-    _TICKER_CACHE["docs"] = docs
-    _TICKER_CACHE["comp_map"] = comp_map
-    return docs, comp_map
+    with _CACHE_LOCK:
+        _TICKER_CACHE["ts"] = now
+        _TICKER_CACHE["docs"] = docs
+        _TICKER_CACHE["comp_map"] = comp_map
+        return dict(_TICKER_CACHE["docs"]), dict(_TICKER_CACHE["comp_map"])
+
+
+def _match_comp_kw(kw, blob_up):
+    return bool(re.search(rf"\b{re.escape(kw)}\b", blob_up))
 
 
 def get_desk_ruler_context(ticker, timeout=4):
@@ -255,8 +362,11 @@ def get_desk_ruler_context(ticker, timeout=4):
         return ""
     try:
         tk = str(ticker or "").upper().strip()
-        docs, _ = _refresh_caches(timeout=timeout)
-        t_doc = docs.get(tk)
+        if not tk:
+            return ""
+        with _CACHE_LOCK:
+            cached_doc = _TICKER_CACHE["docs"].get(tk) if (time.time() - _TICKER_CACHE["ts"] < 600) else None
+        t_doc = cached_doc or get_doc("tickers", tk, timeout=min(3, timeout))
         if not t_doc:
             return ""
         lines = []
@@ -278,12 +388,14 @@ def get_desk_ruler_context(ticker, timeout=4):
         bench_id = t_doc.get("benchLib")
         if bench_id:
             now = time.time()
-            if bench_id not in _BENCH_CACHE["docs"] or now - _BENCH_CACHE["ts"] > 1800:
-                bdoc = get_doc("benchlib", bench_id, timeout=timeout)
+            with _CACHE_LOCK:
+                bdoc = _BENCH_CACHE["docs"].get(bench_id) if (now - _BENCH_CACHE["ts"] <= 1800) else None
+            if bdoc is None:
+                bdoc = get_doc("benchlib", bench_id, timeout=min(3, timeout))
                 if bdoc:
-                    _BENCH_CACHE["docs"][bench_id] = bdoc
-                    _BENCH_CACHE["ts"] = now
-            bdoc = _BENCH_CACHE["docs"].get(bench_id)
+                    with _CACHE_LOCK:
+                        _BENCH_CACHE["docs"][bench_id] = bdoc
+                        _BENCH_CACHE["ts"] = now
             if bdoc:
                 unit = bdoc.get("unit") or ""
                 brows = [row for row in (bdoc.get("rows") or []) if row.get("bench") or row.get("basis") == "相对安慰剂"][:5]
@@ -381,8 +493,11 @@ def sync_event_to_desk(ev, facts, deep_text="", call_gemini_fn=None, api_key="",
 
     # 1. 若标的在研究台已建档
     if tk in docs:
-        t_doc = get_doc("tickers", tk, timeout=timeout) or docs[tk]
-        changed = False
+        t_doc = get_doc("tickers", tk, timeout=timeout) or dict(docs[tk])
+        new_alert = None
+        new_event = None
+        new_media = None
+        fetched_key = None
 
         # (a) 写入未读提醒 alerts（官方事件或 score >= 7 重要媒体）
         if is_official or score >= 7:
@@ -391,7 +506,7 @@ def sync_event_to_desk(ev, facts, deep_text="", call_gemini_fn=None, api_key="",
                 kind = _map_alert_kind(ev, category)
                 level = "高" if score >= 8 else "中"
                 summary_snippet = re.sub(r"\s+", " ", (deep_text or body_cn)).strip()[:260]
-                alerts.insert(0, {
+                new_alert = {
                     "date": bj_today,
                     "kind": kind,
                     "level": level,
@@ -399,9 +514,7 @@ def sync_event_to_desk(ev, facts, deep_text="", call_gemini_fn=None, api_key="",
                     "title": title_cn[:120],
                     "detail": f"【{ev.get('source', '')} · 评分 {score}/10】{summary_snippet}",
                     "url": url,
-                })
-                t_doc["alerts"] = alerts[:80]
-                changed = True
+                }
 
         # (b) 官方公告写入 events（公司公告，严格采用 V2 detail + 五段式 docs 结构）
         if is_official:
@@ -426,29 +539,22 @@ def sync_event_to_desk(ev, facts, deep_text="", call_gemini_fn=None, api_key="",
                 detail_txt = re.sub(r"\s+", " ", (deep_text or body_cn)).strip()[:600]
                 src_short = str(ev.get("source") or "公司公告").split("|")[0].strip()[:32]
                 doc_kind = f"SEC {ev.get('sec_form')}" if ev.get("sec_form") else "新闻稿"
-                events.insert(0, {
+                new_event = {
                     "date": ev_date,
                     "type": ev_type,
                     "title": title_cn[:120],
                     "detail": detail_txt,
                     "url": url,
                     "docs": [f"{doc_kind} |  | {ev_date} | {src_short} | {url}"] if url else [],
-                })
-                t_doc["events"] = events[:100]
-                mon = t_doc.setdefault("monitor", {})
-                fetched = mon.setdefault("fetched", {})
-                if sec_mode:
-                    fetched["sec"] = bj_today
-                else:
-                    fetched["ir"] = bj_today
-                changed = True
+                }
+                fetched_key = "sec" if sec_mode else "ir"
 
         # (c) 专业生科媒体写入 media（媒体舆情）
         elif _is_pro_media(ev.get("source")) and score >= 6:
             media_list = list(t_doc.get("media") or [])
             if not _is_dup_item(media_list, url, title_cn):
                 outlet = str(ev.get("source") or "").replace("生科权威媒体：", "").replace("生科行业媒体：", "").replace(" RSS", "").strip()
-                media_list.insert(0, {
+                new_media = {
                     "date": ev_date,
                     "outlet": outlet[:40],
                     "tier": "一线专业",
@@ -457,36 +563,87 @@ def sync_event_to_desk(ev, facts, deep_text="", call_gemini_fn=None, api_key="",
                     "summary": re.sub(r"\s+", " ", body_cn).strip()[:300],
                     "url": url,
                     "full": "是" if ev.get("has_substantive_body") else "否",
-                })
-                t_doc["media"] = media_list[:80]
-                mon = t_doc.setdefault("monitor", {})
-                mon.setdefault("fetched", {})["media"] = bj_today
-                changed = True
+                }
+                fetched_key = "media"
 
         # (c.5) 官方临床/会议/监管/财报重大公告 -> 自动联动更新既有催化剂排期（直接联动 01 结论卡 · 下一个关键事件）
         extra_warn_items = []
+        cat_changed = False
         is_cat_candidate = is_official and (
             score >= 7
             or any(k in category for k in ("临床", "监管", "事项预告", "合作", "业绩"))
             or bool(re.search(r"(?i)\b(present|data|readout|topline|interim|phase\s*[123i]+|pdufa|fda|snda|nda|bla|trial|conference|webinar)\b", ev.get("title", "")))
         )
         if is_cat_candidate and call_gemini_fn and api_key:
-            cat_changed, cat_warns = _auto_link_catalyst_from_official_event(
+            c_ch, cat_warns = _auto_link_catalyst_from_official_event(
                 tk, t_doc, ev, facts, call_gemini_fn, api_key
             )
-            if cat_changed:
-                changed = True
+            if c_ch:
+                cat_changed = True
             if cat_warns:
                 extra_warn_items.extend(cat_warns)
 
         # (c.6) 官方临床读出 / 监管决定 / 财报结果落地 -> 高置信自动将对应催化剂标为「已发生」并填入结果，无需人工填表收口
         if is_official and call_gemini_fn and api_key:
             if _auto_close_catalyst_on_official_readout(tk, t_doc, ev, facts, deep_text, call_gemini_fn, api_key):
-                changed = True
+                cat_changed = True
 
-        if changed:
-            patch_doc("tickers", tk, t_doc, timeout=timeout)
-            _TICKER_CACHE["docs"][tk] = t_doc
+        # 写入前重读最新文档并仅带 update_mask 提交本函数修改的字段，防止覆盖同时段前端编辑或并发写入
+        if new_alert or new_event or new_media or cat_changed:
+            for _retry in range(2):
+                fresh_doc, fresh_upd = get_doc_with_meta("tickers", tk, timeout=timeout)
+                target_doc = dict(fresh_doc) if fresh_doc is not None else dict(t_doc)
+                update_fields = []
+                if new_alert:
+                    al = list(target_doc.get("alerts") or [])
+                    if not _is_dup_item(al, url, title_cn):
+                        al.insert(0, new_alert)
+                        target_doc["alerts"] = al[:80]
+                        update_fields.append("alerts")
+                if new_event:
+                    evl = list(target_doc.get("events") or [])
+                    if not _is_dup_item(evl, url, title_cn):
+                        evl.insert(0, new_event)
+                        target_doc["events"] = evl[:100]
+                        update_fields.append("events")
+                if new_media:
+                    mdl = list(target_doc.get("media") or [])
+                    if not _is_dup_item(mdl, url, title_cn):
+                        mdl.insert(0, new_media)
+                        target_doc["media"] = mdl[:80]
+                        update_fields.append("media")
+                if fetched_key:
+                    mon = dict(target_doc.get("monitor") or {})
+                    fetched = dict(mon.get("fetched") or {})
+                    if fetched.get(fetched_key) != bj_today:
+                        fetched[fetched_key] = bj_today
+                        mon["fetched"] = fetched
+                        target_doc["monitor"] = mon
+                        update_fields.append("monitor")
+                if cat_changed:
+                    target_doc["catalysts"] = list(t_doc.get("catalysts") or [])
+                    update_fields.append("catalysts")
+
+                if not update_fields:
+                    t_doc = target_doc
+                    break
+                try:
+                    patch_doc(
+                        "tickers",
+                        tk,
+                        target_doc,
+                        timeout=timeout,
+                        update_mask=update_fields,
+                        expected_update_time=fresh_upd or None,
+                    )
+                    with _CACHE_LOCK:
+                        _TICKER_CACHE["docs"][tk] = target_doc
+                    t_doc = target_doc
+                    break
+                except urllib.error.HTTPError as pe:
+                    if pe.code in (409, 412) and _retry == 0:
+                        continue
+                    raise
 
         # (d) 重大事件 / 7+ 分官方公告 / Form 4 / 融资申报 / SEC 红旗硬规则 -> 生成待审核提案 proposals
         redflag_items = _build_sec_redflag_items(ev, ev_date, title_cn, body_cn) + extra_warn_items
@@ -499,13 +656,13 @@ def sync_event_to_desk(ev, facts, deep_text="", call_gemini_fn=None, api_key="",
     targets = set(comp_map.get(tk, set()))
     blob_up = f"{ev.get('title','')} {stock.get('company','')}".upper()
     for kw, syms in comp_map.items():
-        if kw in blob_up:
+        if _match_comp_kw(kw, blob_up):
             targets.update(syms)
 
     for target_sym in targets:
         if target_sym not in docs or score < 6:
             continue
-        t_doc = get_doc("tickers", target_sym, timeout=timeout) or docs[target_sym]
+        t_doc = get_doc("tickers", target_sym, timeout=timeout) or dict(docs[target_sym])
         alerts = list(t_doc.get("alerts") or [])
         comp_title = f"[竞品 {tk}] {title_cn[:95]}"
         if not _is_dup_item(alerts, url, comp_title):
@@ -519,8 +676,51 @@ def sync_event_to_desk(ev, facts, deep_text="", call_gemini_fn=None, api_key="",
                 "url": url,
             })
             t_doc["alerts"] = alerts[:80]
-            patch_doc("tickers", target_sym, t_doc, timeout=timeout)
+            patch_doc("tickers", target_sym, t_doc, timeout=timeout, update_mask=["alerts"])
     return True
+
+
+def submit_sync_event_async(ev, facts, deep_text="", call_gemini_fn=None, api_key="", timeout=8):
+    """异步投递事件桥接任务，保证 monitor.py 微信推送主循环零阻塞。"""
+    global _ASYNC_EXECUTOR
+    if not is_enabled():
+        return None
+    with _CACHE_LOCK:
+        if _ASYNC_EXECUTOR is None:
+            _ASYNC_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="desk-sync")
+        # 清理已完成的 future 避免内存堆积
+        _ASYNC_FUTURES[:] = [f for f in _ASYNC_FUTURES if not f.done()]
+        fut = _ASYNC_EXECUTOR.submit(
+            sync_event_to_desk,
+            ev,
+            facts,
+            deep_text=deep_text,
+            call_gemini_fn=call_gemini_fn,
+            api_key=api_key,
+            timeout=timeout,
+        )
+        _ASYNC_FUTURES.append(fut)
+        return fut
+
+
+def flush_async_tasks(timeout=25):
+    """退出前等待尚未落盘的异步桥接任务完成。"""
+    with _CACHE_LOCK:
+        pending = [f for f in _ASYNC_FUTURES if not f.done()]
+    if not pending:
+        return 0
+    deadline = time.time() + float(timeout)
+    done_cnt = 0
+    for fut in pending:
+        rem = max(0.5, deadline - time.time())
+        try:
+            fut.result(timeout=rem)
+            done_cnt += 1
+        except Exception as fe:
+            print(f"[WARN] Async desk sync task finished with error/timeout: {fe}")
+    with _CACHE_LOCK:
+        _ASYNC_FUTURES[:] = [f for f in _ASYNC_FUTURES if not f.done()]
+    return done_cnt
 
 
 def _normalize_insight_topic(text):
@@ -918,14 +1118,14 @@ def notify_competitor_webcast(sym, company, conf_title, summary, pdf_link, timeo
     targets = set(comp_map.get(tk, set()))
     blob_up = f"{conf_title} {company}".upper()
     for kw, syms in comp_map.items():
-        if kw in blob_up:
+        if _match_comp_kw(kw, blob_up):
             targets.update(syms)
     bj_today = _today_bj()
     sent = 0
     for target_sym in targets:
         if target_sym not in docs:
             continue
-        t_doc = get_doc("tickers", target_sym, timeout=timeout) or docs[target_sym]
+        t_doc = get_doc("tickers", target_sym, timeout=timeout) or dict(docs[target_sym])
         alerts = list(t_doc.get("alerts") or [])
         comp_title = f"[竞品 {tk} 纪要] {str(conf_title or tk)[:85]}"
         if not _is_dup_item(alerts, pdf_link, comp_title):
@@ -939,7 +1139,7 @@ def notify_competitor_webcast(sym, company, conf_title, summary, pdf_link, timeo
                 "url": pdf_link or "",
             })
             t_doc["alerts"] = alerts[:80]
-            patch_doc("tickers", target_sym, t_doc, timeout=timeout)
+            patch_doc("tickers", target_sym, t_doc, timeout=timeout, update_mask=["alerts"])
             sent += 1
     return sent
 
@@ -1204,7 +1404,7 @@ def _supersede_hollow_ir_proposals(tk, new_prop_id, ev, facts, timeout=8):
             return 0
         if "IR 邮件" in src and body_len < 1500:
             return 0
-        all_props = list_collection("proposals", timeout=timeout)
+        all_props = query_proposals_by_status(["pending"], timeout=timeout)
         now_utc = datetime.datetime.now(datetime.timezone.utc)
         now_iso = now_utc.isoformat()
         dismissed = 0
@@ -1243,12 +1443,13 @@ def _supersede_hollow_ir_proposals(tk, new_prop_id, ev, facts, timeout=8):
             )
             if not is_hollow:
                 continue
-            upd = dict(pdoc)
-            upd["status"] = "dismissed"
-            upd["doneAt"] = now_iso
-            upd["applied"] = 0
-            upd["note"] = f"已被完整官方稿提案 {new_prop_id} 自动取代（原：{old_note[:60]}）"
-            patch_doc("proposals", pid, upd, timeout=timeout)
+            upd = {
+                "status": "dismissed",
+                "doneAt": now_iso,
+                "applied": 0,
+                "note": f"已被完整官方稿提案 {new_prop_id} 自动取代（原：{old_note[:60]}）",
+            }
+            patch_doc("proposals", pid, upd, timeout=timeout, update_mask=["status", "doneAt", "applied", "note"])
             dismissed += 1
             print(f"[INFO] Superseded hollow IR proposal {pid} with {new_prop_id} for {tk}")
         return dismissed
@@ -1970,6 +2171,10 @@ def extract_desk_proposal_items(
     except Exception as e1:
         print(f"[WARN] Pass 1 reading memo skipped for {tk} ({fname}): {e1}")
 
+    if deadline is not None and (deadline - time.time()) < 45:
+        print(f"[INFO] Aborting Pass 2 for {tk} ({fname}) near deadline ({deadline - time.time():.1f}s left).")
+        return [], ""
+
     doc_input_label = "Pass 1 买方无损阅读笔记" if reading_memo else "逐页净化原文"
     doc_input_body = reading_memo if reading_memo else excerpt
 
@@ -2194,7 +2399,7 @@ def sync_vault_doc_to_desk(
                 "url": pdf_link or raw_link or "",
             })
             t_doc["alerts"] = alerts[:80]
-            patch_doc("tickers", tk, t_doc, timeout=timeout)
+            patch_doc("tickers", tk, t_doc, timeout=timeout, update_mask=["alerts"])
 
     if deadline and deadline - time.time() < 50:
         print(f"[INFO] Deferring vault proposal extraction for {tk} ({fname}) to next self-heal pass.")
@@ -2231,7 +2436,7 @@ def sync_vault_doc_to_desk(
             "items": items[:25],
         }
         if prop_summary:
-            prop_doc["summary"] = prop_summary[:600]
+            prop_doc["summary"] = prop_summary[:1500]
         patch_doc("proposals", prop_id, prop_doc, timeout=timeout)
         return True
     except Exception as ve:
@@ -2255,9 +2460,9 @@ def find_unsynced_vault_candidates(access_token, lookback_days=7, timeout=10):
     docs, _ = _refresh_caches(timeout=6)
     all_props = list_collection("proposals", timeout=timeout)
 
-    sheet_url = f"https://sheets.googleapis.com/v4/spreadsheets/{SPREADSHEET_ID}/values/Vault!A2:I500"
+    sheet_url = f"https://sheets.googleapis.com/v4/spreadsheets/{SPREADSHEET_ID}/values/Vault!A2:I"
     req = urllib.request.Request(sheet_url, headers={"Authorization": f"Bearer {access_token}"})
-    with urllib.request.urlopen(req, timeout=20) as resp:
+    with urllib.request.urlopen(req, timeout=min(10, max(6, timeout))) as resp:
         rows = json.loads(resp.read().decode("utf-8")).get("values", [])
 
     cutoff_dt = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=8) - datetime.timedelta(days=lookback_days)).strftime("%Y-%m-%d")
@@ -2424,8 +2629,9 @@ def upsert_ticker_session(
                 "note": str(note or "已由云端监测自动预约，会后自动抓流转译"),
             })
         t_doc["sessions"] = sessions
-        patch_doc("tickers", tk, t_doc, timeout=timeout)
-        _TICKER_CACHE["docs"][tk] = t_doc
+        patch_doc("tickers", tk, t_doc, timeout=timeout, update_mask=["sessions"])
+        with _CACHE_LOCK:
+            _TICKER_CACHE["docs"][tk] = t_doc
         return True
     except Exception:
         return False
@@ -2458,7 +2664,7 @@ def complete_ticker_session(sym, conf_title, event_date, dual_pdf_link="", summa
                     match_idx = idx
                     break
 
-        changed = False
+        changed_fields = []
         if match_idx is not None:
             old = dict(sessions[match_idx])
             if dual_pdf_link:
@@ -2472,7 +2678,7 @@ def complete_ticker_session(sym, conf_title, event_date, dual_pdf_link="", summa
                 old["note"] = summary_note or f"云端巡检官网 IR 确认未提供公开音频回放链接（{today_iso} 自动归档）"
             sessions[match_idx] = old
             t_doc["sessions"] = sessions
-            changed = True
+            changed_fields.append("sessions")
 
         if dual_pdf_link:
             events = list(t_doc.get("events") or [])
@@ -2489,12 +2695,13 @@ def complete_ticker_session(sym, conf_title, event_date, dual_pdf_link="", summa
                     ev_obj["docs"] = docs_list
                     events[ev_idx] = ev_obj
                     t_doc["events"] = events
-                    changed = True
+                    changed_fields.append("events")
 
-        if changed:
-            patch_doc("tickers", tk, t_doc, timeout=timeout)
-            _TICKER_CACHE["docs"][tk] = t_doc
-        return changed
+        if changed_fields:
+            patch_doc("tickers", tk, t_doc, timeout=timeout, update_mask=changed_fields)
+            with _CACHE_LOCK:
+                _TICKER_CACHE["docs"][tk] = t_doc
+        return bool(changed_fields)
     except Exception:
         return False
 
@@ -2529,8 +2736,9 @@ def record_ir_heartbeat(tickers, timeout=6):
                 fetched["ir"] = bj_today
                 mon["fetched"] = fetched
                 t_doc["monitor"] = mon
-                patch_doc("tickers", tk, t_doc, timeout=timeout)
-                _TICKER_CACHE["docs"][tk] = t_doc
+                patch_doc("tickers", tk, t_doc, timeout=timeout, update_mask=["monitor"])
+                with _CACHE_LOCK:
+                    _TICKER_CACHE["docs"][tk] = t_doc
                 updated += 1
         patch_doc("macro", "ir_heartbeat", {"date": utc_today, "bjDate": bj_today, "updated": updated}, timeout=timeout)
         _IR_HB_DATE = utc_today
@@ -2542,20 +2750,23 @@ def record_ir_heartbeat(tickers, timeout=6):
 def get_catalyst_radars(force=False, timeout=6):
     """带 10 分钟 TTL 缓存读取 Firestore macro/catalyst_radars；异常时安全返回空结构。"""
     now = time.time()
-    if not force and _RADAR_CACHE["doc"] is not None and now - _RADAR_CACHE["ts"] < 600:
-        return _RADAR_CACHE["doc"]
+    with _CACHE_LOCK:
+        if not force and _RADAR_CACHE["doc"] is not None and now - _RADAR_CACHE["ts"] < 600:
+            return _RADAR_CACHE["doc"]
     if not is_enabled():
         return {"themes": []}
     try:
         doc = get_doc("macro", "catalyst_radars", timeout=timeout) or {"themes": []}
         if not isinstance(doc.get("themes"), list):
             doc["themes"] = []
-        _RADAR_CACHE["doc"] = doc
-        _RADAR_CACHE["ts"] = now
+        with _CACHE_LOCK:
+            _RADAR_CACHE["doc"] = doc
+            _RADAR_CACHE["ts"] = now
         return doc
     except Exception as e:
         print(f"[WARN] Failed to load catalyst_radars: {e}")
-        return _RADAR_CACHE["doc"] or {"themes": []}
+        with _CACHE_LOCK:
+            return _RADAR_CACHE["doc"] or {"themes": []}
 
 
 def get_ticker_context(sym, timeout=6):
@@ -2623,7 +2834,7 @@ def sync_competitor_radar_hit(theme, comp, ev, facts, comp_analysis, timeout=8):
             continue
         try:
             t_doc = get_doc("tickers", h_sym, timeout=timeout) or docs[h_sym]
-            changed = False
+            changed_fields = []
             alerts = list(t_doc.get("alerts") or [])
             al_title = f"[雷达 {theme_name[:12]} · {comp_tk or asset_name[:12]}] {title_cn[:80]}"
             if not _is_dup_item(alerts, url, al_title):
@@ -2637,7 +2848,7 @@ def sync_competitor_radar_hit(theme, comp, ev, facts, comp_analysis, timeout=8):
                     "url": url,
                 })
                 t_doc["alerts"] = alerts[:80]
-                changed = True
+                changed_fields.append("alerts")
 
             comp_log = list(t_doc.get("compLog") or [])
             change_txt = f"【{impact_std}】{title_cn}：{verdict or summary_cn[:220]}"
@@ -2653,11 +2864,12 @@ def sync_competitor_radar_hit(theme, comp, ev, facts, comp_analysis, timeout=8):
                     "url": url,
                 })
                 t_doc["compLog"] = comp_log[:60]
-                changed = True
+                changed_fields.append("compLog")
 
-            if changed:
-                patch_doc("tickers", h_sym, t_doc, timeout=timeout)
-                _TICKER_CACHE["docs"][h_sym] = t_doc
+            if changed_fields:
+                patch_doc("tickers", h_sym, t_doc, timeout=timeout, update_mask=changed_fields)
+                with _CACHE_LOCK:
+                    _TICKER_CACHE["docs"][h_sym] = t_doc
         except Exception as he:
             print(f"[WARN] Radar ticker sync failed for {h_sym}: {he}")
 
@@ -2710,9 +2922,10 @@ def sync_competitor_radar_hit(theme, comp, ev, facts, comp_analysis, timeout=8):
         if updated_radar:
             radar_doc["updatedAt"] = bj_today
             radar_doc["themes"] = themes
-            patch_doc("macro", "catalyst_radars", radar_doc, timeout=timeout)
-            _RADAR_CACHE["doc"] = radar_doc
-            _RADAR_CACHE["ts"] = time.time()
+            patch_doc("macro", "catalyst_radars", radar_doc, timeout=timeout, update_mask=["updatedAt", "themes"])
+            with _CACHE_LOCK:
+                _RADAR_CACHE["doc"] = radar_doc
+                _RADAR_CACHE["ts"] = time.time()
     except Exception as re_err:
         print(f"[WARN] Radar doc update failed for theme {theme_id}: {re_err}")
     return True

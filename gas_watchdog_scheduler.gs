@@ -101,20 +101,26 @@ function wd_readConfig_() {
     const v = String(ab[i][1] || "").trim();
     if (k) out[k] = v;
   }
-  const de = sh.getRange("D2:E10").getValues();
+  const de = sh.getRange("D2:E10").getDisplayValues();
   for (let i = 0; i < de.length; i++) {
     const k = String(de[i][0] || "").trim();
-    const v = de[i][1];
+    const v = String(de[i][1] || "").trim();
     if (k) {
-      if (v instanceof Date) {
-        out[k] = Utilities.formatDate(v, "Asia/Shanghai", k === "DESK_LAST_PX_DATE" ? "yyyy-MM-dd" : "yyyy-MM-dd HH:mm");
-      } else {
-        out[k] = String(v || "").trim();
-      }
+      out[k] = v;
     }
   }
   return out;
 }
+
+// 美股 NYSE 休市日表（2026-2027），避免法定假日误报停更
+const WD_NYSE_HOLIDAYS = {
+  "2026-01-01": true, "2026-01-19": true, "2026-02-16": true, "2026-04-03": true,
+  "2026-05-25": true, "2026-06-19": true, "2026-07-03": true, "2026-09-07": true,
+  "2026-11-26": true, "2026-12-25": true,
+  "2027-01-01": true, "2027-01-18": true, "2027-02-15": true, "2027-03-26": true,
+  "2027-05-31": true, "2027-06-18": true, "2027-07-05": true, "2027-09-06": true,
+  "2027-11-25": true, "2027-12-24": true
+};
 
 function wd_etNowInfo_() {
   const now = new Date();
@@ -125,10 +131,11 @@ function wd_etNowInfo_() {
   const isWeekday = dayIso >= 1 && dayIso <= 5;
   // 活跃窗：美东工作日 03:30 - 20:00（覆盖盘前、盘中与盘后财报/8-K/Form 4 高峰）
   const isActive = isWeekday && hm >= (3 * 60 + 30) && hm <= (20 * 60);
+  const etDateStr = Utilities.formatDate(now, "America/New_York", "yyyy-MM-dd");
   const etStr = Utilities.formatDate(now, "America/New_York", "yyyy-MM-dd HH:mm z");
   const bjDay = Number(Utilities.formatDate(now, "Asia/Shanghai", "u")); // 1=Mon ... 7=Sun
   const bjStr = Utilities.formatDate(now, "Asia/Shanghai", "yyyy-MM-dd HH:mm");
-  return { now: now, isWeekday: isWeekday, isActive: isActive, etStr: etStr, bjDay: bjDay, bjStr: bjStr };
+  return { now: now, hm: hm, isWeekday: isWeekday, isActive: isActive, etDateStr: etDateStr, etStr: etStr, bjDay: bjDay, bjStr: bjStr };
 }
 
 function wd_ghFetch_(pat, apiPath, method, payloadObj) {
@@ -170,9 +177,12 @@ function wd_cancelStaleQueued_(pat, repo, wfFile, maxWaitMins) {
     const r = res.data.workflow_runs[i];
     const createdMs = Date.parse(r.created_at || "");
     const ageMins = isFinite(createdMs) ? (nowMs - createdMs) / 60000 : 0;
+    if (ageMins > 24 * 60) {
+      continue;
+    }
     if (ageMins > (maxWaitMins || 25)) {
       try {
-        wd_ghFetch_(pat, "/repos/" + repo + "/actions/runs/" + r.id + "/cancel", "post", "");
+        wd_ghFetch_(pat, "/repos/" + repo + "/actions/runs/" + r.id + "/cancel", "post", null);
       } catch (e) {}
     } else {
       freshCount++;
@@ -212,9 +222,13 @@ function wd_dispatchMonitor() {
   const cfg = wd_readConfig_();
   const pat = cfg.GITHUB_PAT;
   const pushTok = cfg.PUSHPLUS_TOKEN;
-  if (!pat) return;
-
   const info = wd_etNowInfo_();
+  if (!pat) {
+    wd_maybeRedAlert_(pushTok, "missing_pat", "🚨【哨兵看门狗配置缺失】未读取到 GITHUB_PAT",
+      "检测时间：" + info.bjStr + " 北京时间<br>Google Sheet Config 表中 GITHUB_PAT 为空，看门狗无法巡检或派发云端监控任务，请立即核查！");
+    return;
+  }
+
   const props = PropertiesService.getScriptProperties();
   const nowMs = Date.now();
 
@@ -227,7 +241,7 @@ function wd_dispatchMonitor() {
   }
 
   wd_cancelStaleQueued_(pat, WD_MONITOR_REPO, WD_MONITOR_WF, 25);
-  const res = wd_listRuns_(pat, WD_MONITOR_REPO, WD_MONITOR_WF, 8);
+  const res = wd_listRuns_(pat, WD_MONITOR_REPO, WD_MONITOR_WF, 20);
   if (!res.ok || !res.data) {
     wd_maybeRedAlert_(pushTok, "monitor_api_err", "🚨【哨兵监控异常】无法访问 GitHub Actions API",
       "检测时间：" + info.bjStr + " 北京时间<br>HTTP 状态：" + res.status + "，请检查 GITHUB_PAT 权限或有效期。");
@@ -239,6 +253,7 @@ function wd_dispatchMonitor() {
   let hasFreshQueued = false;
   let lastSuccessMs = 0;
   let recentFailures = 0;
+  let countedStreak = false;
 
   for (let i = 0; i < runs.length; i++) {
     const r = runs[i];
@@ -250,11 +265,15 @@ function wd_dispatchMonitor() {
       if (r.conclusion === "success" && !lastSuccessMs && isFinite(uMs)) {
         lastSuccessMs = uMs;
       }
-      if (recentFailures < 2 && r.conclusion === "failure") {
-        recentFailures++;
-      } else if (r.conclusion === "success") {
-        // 遇到成功即中断连续失败计数
-        if (lastSuccessMs === uMs) break;
+      if (!countedStreak) {
+        if (r.conclusion === "cancelled" || r.conclusion === "skipped") {
+          continue;
+        }
+        if (r.conclusion === "failure" || r.conclusion === "timed_out" || r.conclusion === "startup_failure") {
+          recentFailures++;
+        } else if (r.conclusion === "success") {
+          countedStreak = true;
+        }
       }
     }
   }
@@ -267,10 +286,11 @@ function wd_dispatchMonitor() {
     }
   }
 
-  // 活跃窗（03:30–20:00 ET）严格监控是否断棒 >45 分钟或连续失败 >=2 次
+  // 活跃窗（03:30–20:00 ET）严格监控是否断棒或连续失败 >=2 次（03:30-04:15 ET 启动缓冲期阈值放宽至 75 分钟）
   if (info.isActive) {
     const gapMins = lastSuccessMs ? Math.round((nowMs - lastSuccessMs) / 60000) : 999;
-    const isBroken = gapMins > 45 || recentFailures >= 2;
+    const maxGapMins = (info.hm < 4 * 60 + 15) ? 75 : 45;
+    const isBroken = gapMins > maxGapMins || recentFailures >= 2;
     if (isBroken) {
       props.setProperty("WD_MONITOR_BROKEN", "1");
       const reason = recentFailures >= 2
@@ -340,19 +360,35 @@ function wd_triggerDailySync() {
   wd_dispatchWorkflow_(cfg.GITHUB_PAT, WD_DESK_REPO, WD_DESK_WF);
 }
 
+function wd_calcAllowedGapDays_(etDateStr, etDayIso) {
+  let maxAllowGap = etDayIso === 1 ? 3 : 1;
+  // 若昨日或前几日是 NYSE 休市日，动态顺延允许缓冲天数
+  const baseMs = Date.parse(etDateStr + "T00:00:00Z");
+  if (isFinite(baseMs)) {
+    for (let d = 1; d <= 3; d++) {
+      const prevStr = new Date(baseMs - d * 86400000).toISOString().slice(0, 10);
+      if (WD_NYSE_HOLIDAYS[prevStr]) {
+        maxAllowGap += 1;
+      }
+    }
+  }
+  return maxAllowGap;
+}
+
 /**
  * 任务 3：每天北京时间 07:50 核查研究台最新日线日期与同步结果；停更自动补跑并发红警
  */
 function wd_checkDataFreshness() {
   const info = wd_etNowInfo_();
   if (info.bjDay < 2 || info.bjDay > 6) return;
+  const etTodayStr = info.etDateStr;
+  if (WD_NYSE_HOLIDAYS[etTodayStr]) return; // 美股法定休市日跳过
   const cfg = wd_readConfig_();
   const pat = cfg.GITHUB_PAT;
   const pushTok = cfg.PUSHPLUS_TOKEN;
   const pxDate = cfg.DESK_LAST_PX_DATE || "";
 
   // 北京时间周二~六 07:50 对应美东周一~五 18:50/19:50（当晚已收盘），预期最新交易日即为当前美东日期
-  const etTodayStr = Utilities.formatDate(new Date(), "America/New_York", "yyyy-MM-dd");
   const etDayIso = Number(Utilities.formatDate(new Date(), "America/New_York", "u"));
   let staleDays = 99;
   if (pxDate && /^\d{4}-\d{2}-\d{2}$/.test(pxDate)) {
@@ -370,7 +406,7 @@ function wd_checkDataFreshness() {
     }
   }
 
-  const maxAllowGap = etDayIso === 1 ? 3 : 1; // 周一允许含前周五（差3天）或节假日，周二~五允许1天缓冲
+  const maxAllowGap = wd_calcAllowedGapDays_(etTodayStr, etDayIso);
   if (staleDays > maxAllowGap || syncFailed) {
     if (pat) wd_dispatchWorkflow_(pat, WD_DESK_REPO, WD_DESK_WF);
     wd_maybeRedAlert_(
@@ -402,19 +438,31 @@ function wd_sendMorningHealthBrief() {
   let monOk24 = 0;
   let monApiOk = false;
   if (pat) {
-    const mRes = wd_listRuns_(pat, WD_MONITOR_REPO, WD_MONITOR_WF, 100);
-    if (mRes.ok && mRes.data && mRes.data.workflow_runs) {
+    for (let page = 1; page <= 2; page++) {
+      const mRes = wd_ghFetch_(
+        pat,
+        "/repos/" + WD_MONITOR_REPO + "/actions/workflows/" + WD_MONITOR_WF + "/runs?per_page=100&page=" + page,
+        "get"
+      );
+      if (!mRes.ok || !mRes.data || !mRes.data.workflow_runs) break;
       monApiOk = true;
       const runs = mRes.data.workflow_runs;
+      if (!runs.length) break;
+      let hasOlderThan24h = false;
       for (let i = 0; i < runs.length; i++) {
         const r = runs[i];
         const cMs = Date.parse(r.created_at || "");
-        if (!isFinite(cMs) || cMs < dayAgoMs) continue;
+        if (!isFinite(cMs)) continue;
+        if (cMs < dayAgoMs) {
+          hasOlderThan24h = true;
+          continue;
+        }
         if (r.status === "completed") {
           monTotal24++;
           if (r.conclusion === "success") monOk24++;
         }
       }
+      if (hasOlderThan24h || runs.length < 100) break;
     }
   }
 
@@ -428,8 +476,17 @@ function wd_sendMorningHealthBrief() {
   }
 
   const pxDate = cfg.DESK_LAST_PX_DATE || "缺失";
+  const etDayIso = Number(Utilities.formatDate(new Date(), "America/New_York", "u"));
+  let pxFresh = false;
+  if (/^\d{4}-\d{2}-\d{2}$/.test(pxDate)) {
+    const pxMs = Date.parse(pxDate + "T00:00:00Z");
+    const targetMs = Date.parse(info.etDateStr + "T00:00:00Z");
+    const staleDays = Math.round((targetMs - pxMs) / 86400000);
+    const allowGap = wd_calcAllowedGapDays_(info.etDateStr, etDayIso) + (etDayIso >= 6 ? 2 : 0);
+    pxFresh = staleDays <= allowGap;
+  }
   const radarHp = cfg.DESK_RADAR_HEALTH || "—";
-  const isHealthy = monApiOk && monOk24 > 0 && !/失败|failure|timed_out/i.test(syncTxt) && pxDate !== "缺失";
+  const isHealthy = monApiOk && monOk24 > 0 && !/失败|failure|timed_out/i.test(syncTxt) && pxDate !== "缺失" && pxFresh;
   const headIcon = isHealthy ? "🟢" : "🚨";
   const title = headIcon + "【生科系统早安体检】" + (isHealthy ? "全部正常 · 行情至 " + pxDate : "发现异常请排查");
 

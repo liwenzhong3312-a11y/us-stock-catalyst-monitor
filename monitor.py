@@ -34,28 +34,15 @@ import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from zoneinfo import ZoneInfo
 
+import gemini_client
+
 SPREADSHEET_ID = os.environ.get(
     "SPREADSHEET_ID", "1pIKfEy9UNPs32W5gBFJu3N5doqU-SKCvIBDjX-TMwGQ"
 )
 SEC_USER_AGENT = "AntigravityBiotechMonitor/3.0 (neo664939@gmail.com)"
 
-# 模型清单按 2026-12-03 对全部 5 个 Key 实测维护：移除 404(2.5) 与永久 429(Pro) 模型；深度分析优先尝鲜 gemini-4-hydrogen，拥堵时秒切 3-flash
-GEMINI_TRIAGE_MODELS = [
-    "gemini-3-flash-preview",
-    "gemini-3.5-flash-lite",
-    "gemini-3.1-flash-lite",
-    "gemini-flash-lite-latest",
-    "gemini-4-hydrogen",
-]
-
-GEMINI_DEEP_MODELS = [
-    "gemini-3-flash-preview",
-    "gemini-3.5-flash-lite",
-    "gemini-3.1-flash-lite",
-    "gemini-flash-lite-latest",
-    "gemini-3.5-flash",
-    "gemini-4-hydrogen",
-]
+GEMINI_TRIAGE_MODELS = gemini_client.FAST_MODELS
+GEMINI_DEEP_MODELS = gemini_client.DEEP_MODELS
 
 
 def http_json(url, method="GET", headers=None, payload=None, timeout=30):
@@ -72,7 +59,10 @@ def http_json(url, method="GET", headers=None, payload=None, timeout=30):
                 if not raw:
                     return {}
                 return json.loads(raw.decode("utf-8", errors="replace"))
-        except urllib.error.HTTPError:
+        except urllib.error.HTTPError as e:
+            if e.code in (429, 500, 502, 503, 504) and attempt < 2:
+                time.sleep(1.0 * (2 ** attempt))
+                continue
             raise
         except Exception:
             if attempt == 2:
@@ -526,10 +516,11 @@ def get_google_access_token():
 
 
 _PROCESSED_TITLE_LENS = {}
+_TODAY_OFFICIAL_TICKERS = set()
 
 
 def load_sheet_state(access_token):
-    ranges = ["Portfolio!A2:H50", "Config!A2:B20", "Logs!F2:I5000"]
+    ranges = ["Portfolio!A2:H", "Config!A2:B", "Logs!A2:I"]
     q = "&".join(f"ranges={urllib.parse.quote(r)}" for r in ranges)
     url = f"https://sheets.googleapis.com/v4/spreadsheets/{SPREADSHEET_ID}/values:batchGet?{q}"
     res = http_json(url, headers={"Authorization": f"Bearer {access_token}"})
@@ -591,17 +582,32 @@ def load_sheet_state(access_token):
     processed_ids = set()
     processed_titles = set()
     _PROCESSED_TITLE_LENS.clear()
+    _TODAY_OFFICIAL_TICKERS.clear()
+    bj_today = (
+        datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=8)
+    ).strftime("%Y-%m-%d")
     for row in log_rows:
-        # Logs!F2:I5000 -> [0]=Body(F), [1]=Deep(G), [2]=URL(H), [3]=ID(I)
-        body_str = str(row[0]) if len(row) >= 1 else ""
-        raw_h = str(row[2]).strip() if len(row) >= 3 else ""
-        ev_id_str = str(row[3]).strip() if len(row) >= 4 else ""
+        # Logs!A2:I -> [0]=Time(A), [1]=Ticker(B), [2]=Source(C), [5]=Body(F), [7]=URL(H), [8]=ID(I)
+        time_str = str(row[0]).strip() if len(row) >= 1 else ""
+        tk_str = str(row[1]).strip().upper() if len(row) >= 2 else ""
+        src_str = str(row[2]).strip() if len(row) >= 3 else ""
+        body_str = str(row[5]) if len(row) >= 6 else ""
+        raw_h = str(row[7]).strip() if len(row) >= 8 else ""
+        ev_id_str = str(row[8]).strip() if len(row) >= 9 else ""
         if ev_id_str:
             processed_ids.add(ev_id_str)
+        if (
+            tk_str
+            and tk_str != "INDUSTRY"
+            and not tk_str.startswith("RADAR:")
+            and time_str.startswith(bj_today)
+            and any(k in src_str for k in ("官方", "SEC", "IR", "WIRE", "NEWSWIRE", "BusinessWire", "GlobeNewswire", "PR Newswire"))
+        ):
+            _TODAY_OFFICIAL_TICKERS.add(tk_str)
         if raw_h:
             clean_h = re.sub(r"\(https?://[^\)]+\)", "", raw_h).strip().lower()
             if clean_h:
-                nt = re.sub(r"[^a-z0-9]+", "", clean_h)
+                nt = re.sub(r"[^a-z0-9\u4e00-\u9fa5]+", "", clean_h)
                 if nt:
                     processed_titles.add(nt)
                     prev_len = _PROCESSED_TITLE_LENS.get(nt, 0)
@@ -718,11 +724,8 @@ def fetch_sec_press_exhibits(cik_int, acc_no_hyphen, max_chars=25000):
         if lm:
             try:
                 naive_dt = datetime.datetime.strptime(lm, "%Y-%m-%d %H:%M:%S")
-                # 美东夏令时 (3月-11月初) UTC-4，冬令时 UTC-5（不依赖外部 tzdata 库）
-                et_offset = -4 if 3 <= naive_dt.month <= 10 else -5
-                real_et_dt = naive_dt.replace(
-                    tzinfo=datetime.timezone(datetime.timedelta(hours=et_offset), name="EDT" if et_offset == -4 else "EST")
-                )
+                et_tz = _us_eastern_now(naive_dt.replace(tzinfo=datetime.timezone.utc))[0].tzinfo
+                real_et_dt = naive_dt.replace(tzinfo=et_tz)
                 break
             except Exception:
                 pass
@@ -772,13 +775,8 @@ def fetch_sec_filing_accept_time(cik_int, acc_no_hyphen):
             lm = (it.get("last-modified") or "").strip()
             if lm:
                 naive_dt = datetime.datetime.strptime(lm, "%Y-%m-%d %H:%M:%S")
-                et_offset = -4 if 3 <= naive_dt.month <= 10 else -5
-                return naive_dt.replace(
-                    tzinfo=datetime.timezone(
-                        datetime.timedelta(hours=et_offset),
-                        name="EDT" if et_offset == -4 else "EST",
-                    )
-                ), items_meta
+                et_tz = _us_eastern_now(naive_dt.replace(tzinfo=datetime.timezone.utc))[0].tzinfo
+                return naive_dt.replace(tzinfo=et_tz), items_meta
     except Exception:
         pass
     return None, []
@@ -951,7 +949,7 @@ def fetch_sec_10q_10k_summary(cik_int, acc_no_hyphen, prim_doc, form, stock):
     try:
         req = urllib.request.Request(doc_url, headers={"User-Agent": SEC_USER_AGENT})
         with urllib.request.urlopen(req, timeout=25) as resp:
-            raw_html = resp.read().decode("utf-8", errors="replace")
+            raw_html = resp.read(4 * 1024 * 1024).decode("utf-8", errors="replace")
         full_txt = clean_boilerplate_text(html_to_text(raw_html))
         # 查找 MD&A 章节正文中出现的位置（跳过目录 TOC 中的短行）
         mda_matches = [
@@ -1077,7 +1075,7 @@ def fetch_sec_edgar_events(stock, cik, max_age_hours=36):
 
             try:
                 dt = datetime.datetime.strptime(f_date_str, "%Y-%m-%d").replace(tzinfo=datetime.timezone.utc)
-                if (now_utc - dt).total_seconds() / 3600.0 > max_age_hours:
+                if (now_utc - dt).total_seconds() / 3600.0 > (max_age_hours + 24):
                     continue
             except Exception:
                 continue
@@ -2018,7 +2016,7 @@ def process_competitor_radar_event(ev, theme, comp, config, access_token, proces
         {format_body_for_wechat_html(summary_cn)}
       </div>
       <p style="margin:6px 0;font-size:12.5px;opacity:0.85;">
-        <a href="{ev.get('url','')}">🔗 查看原文</a> ｜ 📊 已同步研究台《催化剂雷达》与 {html.escape(holdings_str)} 竞品动态
+        <a href="{html.escape(str(ev.get('url') or ''), quote=True)}">🔗 查看原文</a> ｜ 📊 已同步研究台《催化剂雷达》与 {html.escape(holdings_str)} 竞品动态
       </p>
     </div>
     """
@@ -2174,7 +2172,7 @@ def fetch_biocentury_rss_events(portfolio, processed_ids, max_age_hours=28):
                     })
                     digest_lines.append(f"• Title: {title}\n  Summary: {desc}\n  URL: {link}")
                     if link:
-                        digest_html_links.append(f'<a href="{link}">{html.escape(title)}</a>')
+                        digest_html_links.append(f'<a href="{html.escape(link, quote=True)}">{html.escape(title)}</a>')
 
             # 每日汇总推送 1 次行业速览（北京时间 08:00 后且当日未推送过、至少有 3 条新资讯）
             digest_id = f"{feed['prefix']}_DIGEST_{bj_now.strftime('%Y%m%d')}"
@@ -2228,14 +2226,14 @@ def fetch_gmail_imap_events(config, portfolio, processed_ids, max_age_hours=24):
     if not app_pwd or "可选" in app_pwd or "请" in app_pwd:
         return events
 
+    mail = None
     try:
-        mail = imaplib.IMAP4_SSL("imap.gmail.com", 993)
+        mail = imaplib.IMAP4_SSL("imap.gmail.com", 993, timeout=15)
         mail.login(gmail_user, app_pwd)
         mail.select("INBOX")
         since_date = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=2)).strftime("%d-%b-%Y")
         status, data = mail.search(None, f'(SINCE "{since_date}")')
         if status != "OK" or not data or not data[0]:
-            mail.logout()
             return events
 
         now_utc = datetime.datetime.now(datetime.timezone.utc)
@@ -2424,118 +2422,31 @@ def fetch_gmail_imap_events(config, portfolio, processed_ids, max_age_hours=24):
                             "raw_html": raw_html,
                         }
                     )
-        mail.logout()
     except Exception as e:
         print(f"[WARN] Gmail IMAP check error: {e}")
+    finally:
+        if mail is not None:
+            try:
+                mail.logout()
+            except Exception:
+                pass
     return events
 
 
-_GEMINI_KEY_IDX = 0
-_MODEL_COOLDOWN_UNTIL = {}
-
-
 def parse_api_keys(raw_key_str):
-    if not raw_key_str:
-        return []
-    keys = [
-        k.strip()
-        for k in re.split(r"[,，;\n\r\s]+", str(raw_key_str))
-        if k.strip() and not k.strip().startswith("请")
-    ]
-    return list(dict.fromkeys(keys))
+    return gemini_client.parse_api_keys(raw_key_str)
 
 
-def call_gemini(api_key, prompt, expect_json=False, use_search=False, deep_thinking=False, models=None):
-    global _GEMINI_KEY_IDX
-    keys = parse_api_keys(api_key) if isinstance(api_key, str) else list(api_key)
-    if not keys:
-        return None, None
-    model_list = list(models or (GEMINI_TRIAGE_MODELS if expect_json else GEMINI_DEEP_MODELS))
-    now_ts = time.time()
-    active_models = [m for m in model_list if now_ts >= _MODEL_COOLDOWN_UNTIL.get(m, 0)]
-    if not active_models:
-        _MODEL_COOLDOWN_UNTIL.clear()
-        active_models = model_list
-
-    for model in active_models:
-        rate_limit_hits = 0
-        overload_hits = 0
-        for attempt in range(len(keys)):
-            cur_key = keys[(_GEMINI_KEY_IDX + attempt) % len(keys)]
-            url = (
-                f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-                f"?key={urllib.parse.quote(cur_key)}"
-            )
-            gen_cfg = {
-                "temperature": 0.1 if expect_json else 0.15,
-                "maxOutputTokens": 16384,
-            }
-            if expect_json:
-                gen_cfg["responseMimeType"] = "application/json"
-            if deep_thinking:
-                gen_cfg["thinkingConfig"] = {"thinkingBudget": 8192}
-
-            payload = {
-                "contents": [{"parts": [{"text": prompt}]}],
-                "generationConfig": gen_cfg,
-            }
-            if use_search:
-                payload["tools"] = [{"google_search": {}}]
-
-            try:
-                if model in ("gemini-4-hydrogen", "gemini-3.5-flash"):
-                    req_timeout = 35 if deep_thinking else 22
-                else:
-                    req_timeout = 65 if deep_thinking else 45
-                req = urllib.request.Request(
-                    url,
-                    data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-                    headers={"Content-Type": "application/json; charset=utf-8"},
-                    method="POST",
-                )
-                with urllib.request.urlopen(req, timeout=req_timeout) as r_obj:
-                    raw_bytes = r_obj.read()
-                resp = json.loads(raw_bytes.decode("utf-8", errors="replace")) if raw_bytes else {}
-                _GEMINI_KEY_IDX = (_GEMINI_KEY_IDX + attempt + 1) % len(keys)
-                candidates = resp.get("candidates", [])
-                if candidates and "content" in candidates[0]:
-                    parts = candidates[0]["content"].get("parts", [])
-                    text = "\n".join(
-                        p.get("text", "") for p in parts if p.get("text") and not p.get("thought")
-                    ).strip()
-                    if text:
-                        u = resp.get("usageMetadata", {})
-                        t_cnt = u.get("thoughtsTokenCount", 0)
-                        label = f"{model} (Thinking:{t_cnt}tok)" if t_cnt else model
-                        return text, label
-            except urllib.error.HTTPError as e:
-                print(f"[WARN] Gemini key#{attempt+1} model {model} HTTP {e.code}: {e}")
-                if e.code == 404:
-                    _MODEL_COOLDOWN_UNTIL[model] = float("inf")
-                    print(f"[WARN] Gemini model {model} returned 404 (已下线)，本次运行内永久跳过。")
-                    break
-                if e.code in (429, 503):
-                    rate_limit_hits += 1
-                    if e.code == 503:
-                        overload_hits += 1
-                        if overload_hits >= 2:
-                            _MODEL_COOLDOWN_UNTIL[model] = time.time() + 180
-                            print(f"[INFO] Fast-cooling overloaded model {model} for 180s.")
-                            break
-                    time.sleep(0.5)
-                    continue
-            except Exception as e:
-                print(f"[WARN] Gemini key#{attempt+1} model {model} error: {e}")
-                if isinstance(e, TimeoutError) or "timed out" in str(e).lower():
-                    overload_hits += 1
-                    if overload_hits >= 2:
-                        _MODEL_COOLDOWN_UNTIL[model] = time.time() + 180
-                        print(f"[INFO] Fast-cooling overloaded model {model} for 180s.")
-                        break
-        if rate_limit_hits >= len(keys):
-            _MODEL_COOLDOWN_UNTIL[model] = time.time() + 180
-            print(f"[INFO] Cooling down rate-limited model {model} for 180s to avoid repeated 429/503 retries.")
-    return None, None
+def call_gemini(api_key, prompt, expect_json=False, use_search=False, deep_thinking=False, models=None, deadline=None):
+    return gemini_client.call_gemini(
+        api_key,
+        prompt,
+        expect_json=expect_json,
+        use_search=use_search,
+        deep_thinking=deep_thinking,
+        models=models,
+        deadline=deadline,
+    )
 
 
 
@@ -3071,7 +2982,7 @@ def process_single_event(ev, config, access_token, vault_knowledge, processed_id
 
     # 分支 A：生科行业综合速览 Newsletter
     if ev_type == "industry_digest":
-        norm_title = re.sub(r"[^a-z0-9]+", "", ev["title"].lower())
+        norm_title = re.sub(r"[^a-z0-9\u4e00-\u9fa5]+", "", ev["title"].lower())
         if processed_titles is not None and norm_title and norm_title in processed_titles:
             print(f"[INFO] Skipped duplicate industry newsletter by title: {ev['title']}")
             processed_ids.add(ev["id"])
@@ -3085,6 +2996,7 @@ def process_single_event(ev, config, access_token, vault_knowledge, processed_id
         push_title = f"【行业速览】{media_name} | {topic_cn}"
         pub_time_str = format_pub_time(ev.get("published_at"), time_label="发布时间")
         src_disp = _clean_source_display(ev)
+        safe_ev_url = html.escape(str(ev.get("url") or ""), quote=True)
         html_body = f"""
         <div style="font-family:sans-serif;line-height:1.68;font-size:14px;">
           <p style="margin:0 0 6px 0;font-size:13px;opacity:0.85;">
@@ -3096,7 +3008,7 @@ def process_single_event(ev, config, access_token, vault_knowledge, processed_id
           <div style="margin:8px 0;font-size:14px;">{format_body_for_wechat_html(digest_text)}</div>
           <hr style="border:none;border-top:1px solid rgba(128,128,128,0.3);margin:8px 0;"/>
           <p style="margin:4px 0;font-size:13px;opacity:0.85;">
-            <a href="{ev['url']}">🔗 查看原始邮件</a> ｜ <a href="https://docs.google.com/spreadsheets/d/{SPREADSHEET_ID}/edit">📊 云端历史归档表</a>
+            <a href="{safe_ev_url}">🔗 查看原始邮件</a> ｜ <a href="https://docs.google.com/spreadsheets/d/{SPREADSHEET_ID}/edit">📊 云端历史归档表</a>
           </p>
         </div>
         """
@@ -3104,23 +3016,26 @@ def process_single_event(ev, config, access_token, vault_knowledge, processed_id
         print(f"[INFO] Sent Industry Digest: {push_title}")
 
         bj_time = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=8)).strftime("%Y-%m-%d %H:%M:%S")
-        append_sheet_log(
-            access_token,
-            [
-                bj_time,
-                "INDUSTRY",
-                f"{ev['source']} | {pub_time_str}",
-                "行业速览",
-                5,
-                f"【信源】{ev['source']}\n【原标题】{ev['title']}\n【行业要闻速览】\n{digest_text}",
-                "生科行业综合速览（不针对单一持仓标的，无个股深度解读）",
-                f"{ev['title']} ({ev['url']})",
-                ev["id"],
-            ],
-        )
         processed_ids.add(ev["id"])
         if processed_titles is not None and norm_title:
             processed_titles.add(norm_title)
+        try:
+            append_sheet_log(
+                access_token,
+                [
+                    bj_time,
+                    "INDUSTRY",
+                    f"{ev['source']} | {pub_time_str}",
+                    "行业速览",
+                    5,
+                    f"【信源】{ev['source']}\n【原标题】{ev['title']}\n【行业要闻速览】\n{digest_text}",
+                    "生科行业综合速览（不针对单一持仓标的，无个股深度解读）",
+                    f"{ev['title']} ({ev['url']})",
+                    ev["id"],
+                ],
+            )
+        except Exception as ale:
+            print(f"[WARN] append_sheet_log failed for industry digest {ev['id']}: {ale}")
         return
 
     # 分支 B：持仓标的个股催化剂（【官方】 vs 【第三方】）
@@ -3128,7 +3043,7 @@ def process_single_event(ev, config, access_token, vault_knowledge, processed_id
     is_official = is_official_event(ev)
 
     # 标题防重复：在调用大模型前先检查是否已推送过相同标题；若旧记录为半截短讯 (<900字) 而本次为官方完整全文 (>=1800字)，允许升级补推！
-    norm_title = re.sub(r"[^a-z0-9]+", "", ev["title"].lower())
+    norm_title = re.sub(r"[^a-z0-9\u4e00-\u9fa5]+", "", ev["title"].lower())
     is_full_upgrade = False
     if processed_titles is not None and norm_title and norm_title in processed_titles:
         prev_body_len = _PROCESSED_TITLE_LENS.get(norm_title, 99999)
@@ -3272,7 +3187,7 @@ def process_single_event(ev, config, access_token, vault_knowledge, processed_id
       </div>
       <hr style="border:none;border-top:1px solid rgba(128,128,128,0.3);margin:10px 0;"/>
       <p style="margin:4px 0;font-size:12.5px;opacity:0.85;">
-        <a href="{ev['url']}">🔗 查看英文原稿</a> ｜ <a href="https://docs.google.com/spreadsheets/d/{SPREADSHEET_ID}/edit">📊 打开云端历史归档 (Logs)</a>
+        <a href="{html.escape(str(ev.get('url') or ''), quote=True)}">🔗 查看英文原稿</a> ｜ <a href="https://docs.google.com/spreadsheets/d/{SPREADSHEET_ID}/edit">📊 打开云端历史归档 (Logs)</a>
       </p>
     </div>
     """
@@ -3288,20 +3203,6 @@ def process_single_event(ev, config, access_token, vault_knowledge, processed_id
         datetime.datetime.now(datetime.timezone.utc)
         + datetime.timedelta(hours=8)
     ).strftime("%Y-%m-%d %H:%M:%S")
-    append_sheet_log(
-        access_token,
-        [
-            bj_time,
-            stock["ticker"],
-            f"{ev['source']} | 发布于 {pub_time_str}",
-            category,
-            score,
-            f"【{time_label}】{pub_time_str}\n【原始信源】{ev['source']}\n【英文原标题】{ev['title']}\n【中文翻译标题】{title_cn}\n【中文翻译正文】{body_cn}",
-            log_deep_text,
-            f"{ev['title']} ({ev['url']})",
-            ev["id"],
-        ],
-    )
     processed_ids.add(ev["id"])
     if processed_titles is not None and norm_title:
         processed_titles.add(norm_title)
@@ -3310,8 +3211,25 @@ def process_single_event(ev, config, access_token, vault_knowledge, processed_id
             len(str(body_cn or "")),
         )
     try:
+        append_sheet_log(
+            access_token,
+            [
+                bj_time,
+                stock["ticker"],
+                f"{ev['source']} | 发布于 {pub_time_str}",
+                category,
+                score,
+                f"【{time_label}】{pub_time_str}\n【原始信源】{ev['source']}\n【英文原标题】{ev['title']}\n【中文翻译标题】{title_cn}\n【中文翻译正文】{body_cn}",
+                log_deep_text,
+                f"{ev['title']} ({ev['url']})",
+                ev["id"],
+            ],
+        )
+    except Exception as ale:
+        print(f"[WARN] append_sheet_log failed for {ev['id']}: {ale}")
+    try:
         import desk_bridge
-        desk_bridge.sync_event_to_desk(
+        desk_bridge.submit_sync_event_async(
             ev,
             facts,
             deep_text=deep_text,
@@ -3343,27 +3261,9 @@ def process_single_event(ev, config, access_token, vault_knowledge, processed_id
 
 
 def _us_eastern_now(now_utc=None):
-    """获取美国纽约实时时间（自动精确处理每年 3 月第二个周日夏令时 EDT UTC-4 与 11 月第一个周日冬令时 EST UTC-5，兼容 Linux/Windows 无依赖环境）"""
-    if now_utc is None:
-        now_utc = datetime.datetime.now(datetime.timezone.utc)
-    try:
-        return now_utc.astimezone(ZoneInfo("America/New_York")), now_utc.astimezone(ZoneInfo("America/New_York")).tzname() or "ET"
-    except Exception:
-        yr = now_utc.year
-        # 3月第二个周日 07:00 UTC (02:00 EST) 进入夏令时 EDT (UTC-4)
-        mar1 = datetime.datetime(yr, 3, 1, tzinfo=datetime.timezone.utc)
-        first_sun_mar = 1 + (6 - mar1.weekday()) % 7
-        dst_start_utc = datetime.datetime(yr, 3, first_sun_mar + 7, 7, 0, tzinfo=datetime.timezone.utc)
-        # 11月第一个周日 06:00 UTC (02:00 EDT) 回到冬令时 EST (UTC-5)
-        nov1 = datetime.datetime(yr, 11, 1, tzinfo=datetime.timezone.utc)
-        first_sun_nov = 1 + (6 - nov1.weekday()) % 7
-        dst_end_utc = datetime.datetime(yr, 11, first_sun_nov, 6, 0, tzinfo=datetime.timezone.utc)
-        if dst_start_utc <= now_utc < dst_end_utc:
-            tz = datetime.timezone(datetime.timedelta(hours=-4), name="EDT")
-            return now_utc.astimezone(tz), "EDT"
-        else:
-            tz = datetime.timezone(datetime.timedelta(hours=-5), name="EST")
-            return now_utc.astimezone(tz), "EST"
+    """获取美国纽约实时时间（统一委托 gemini_client.eastern_now，精确处理 DST）"""
+    et_dt = gemini_client.eastern_now(now_utc)
+    return et_dt, et_dt.tzname() or "ET"
 
 
 def get_us_market_schedule_state(now_utc=None):
@@ -3402,17 +3302,21 @@ def get_us_market_schedule_state(now_utc=None):
     }
 
 
-def trigger_next_github_relay(config, force=False):
-    """在 14 分钟周期结束时自动触发下一棒 GitHub Actions workflow_dispatch，彻底消除 GitHub schedule cron 延迟与跳帧"""
+def _mark_relay_handled():
     try:
         with open("/tmp/relay_handled", "w") as f:
             f.write("1")
     except Exception:
         pass
+
+
+def trigger_next_github_relay(config, force=False):
+    """在 14 分钟周期结束时自动触发下一棒 GitHub Actions workflow_dispatch，彻底消除 GitHub schedule cron 延迟与跳帧"""
     sched = get_us_market_schedule_state()
     gh_pat = (config.get("GITHUB_PAT") or os.environ.get("GITHUB_PAT") or "").strip()
     if not gh_pat:
         return
+    repo = os.environ.get("GITHUB_REPOSITORY", "liwenzhong3312-a11y/us-stock-catalyst-monitor")
     headers = {
         "Authorization": f"Bearer {gh_pat}",
         "Accept": "application/vnd.github+json",
@@ -3420,7 +3324,7 @@ def trigger_next_github_relay(config, force=False):
     }
     try:
         # 检查 queued 任务，自动清理排队超过 25 分钟的僵尸 run，避免阻塞整个接力链
-        runs_url = "https://api.github.com/repos/liwenzhong3312-a11y/us-stock-catalyst-monitor/actions/runs?status=queued&per_page=8"
+        runs_url = f"https://api.github.com/repos/{repo}/actions/runs?status=queued&per_page=8"
         res = http_json(runs_url, headers=headers, timeout=10)
         now_utc = datetime.datetime.now(datetime.timezone.utc)
         active_queued = 0
@@ -3439,7 +3343,7 @@ def trigger_next_github_relay(config, force=False):
                 continue
             if age_sec > 25 * 60 and rid:
                 try:
-                    c_url = f"https://api.github.com/repos/liwenzhong3312-a11y/us-stock-catalyst-monitor/actions/runs/{rid}/cancel"
+                    c_url = f"https://api.github.com/repos/{repo}/actions/runs/{rid}/cancel"
                     creq = urllib.request.Request(c_url, data=b"", headers=headers, method="POST")
                     with urllib.request.urlopen(creq, timeout=8) as cresp:
                         print(f"[INFO] Cancelled stale queued run {rid} (created_at={c_at}, HTTP {cresp.status}).")
@@ -3453,9 +3357,10 @@ def trigger_next_github_relay(config, force=False):
             else:
                 active_queued += 1
         if active_queued > 0:
+            _mark_relay_handled()
             print(f"[INFO] Next GitHub Actions run is already queued ({active_queued} fresh), skipping self-dispatch.")
             return
-        disp_url = "https://api.github.com/repos/liwenzhong3312-a11y/us-stock-catalyst-monitor/actions/workflows/monitor.yml/dispatches"
+        disp_url = f"https://api.github.com/repos/{repo}/actions/workflows/monitor.yml/dispatches"
         req = urllib.request.Request(
             disp_url,
             data=json.dumps({"ref": "main"}).encode("utf-8"),
@@ -3463,6 +3368,8 @@ def trigger_next_github_relay(config, force=False):
             method="POST",
         )
         with urllib.request.urlopen(req, timeout=10) as resp:
+            if 200 <= resp.status < 300:
+                _mark_relay_handled()
             mode_tag = "HIGH-FREQ-PEAK" if sched["is_high_freq_window"] else "LOW-FREQ-CRUISE"
             print(f"[INFO] Successfully triggered next GitHub Actions relay [{mode_tag}] at {sched['et_str']} (HTTP {resp.status}).")
     except Exception as e:
@@ -3497,7 +3404,7 @@ def main(duration_minutes=0):
         last_media_rss_check = 0
         last_vault_check = 0
         last_intraday_check = 0
-        recent_official_syms = set()
+        recent_official_syms = set(_TODAY_OFFICIAL_TICKERS)
         bg_worker_lock = threading.Lock()
         bg_thread = None
 
@@ -3505,8 +3412,9 @@ def main(duration_minutes=0):
             nonlocal vault_knowledge
             try:
                 from vault_sync import sync_drive_vault
-                portfolio_snapshot = list(portfolio)
-                vault_knowledge = sync_drive_vault(
+                with bg_worker_lock:
+                    portfolio_snapshot = list(portfolio)
+                new_vk = sync_drive_vault(
                     access_token,
                     config,
                     portfolio_snapshot,
@@ -3514,12 +3422,14 @@ def main(duration_minutes=0):
                     deadline=end_time - 25,
                     max_files_per_pass=3,
                 )
-                existing_tks = {str(s.get("ticker") or "").upper() for s in portfolio}
-                for item in portfolio_snapshot:
-                    tk_new = str(item.get("ticker") or "").upper()
-                    if tk_new and tk_new not in existing_tks:
-                        portfolio.append(item)
-                        existing_tks.add(tk_new)
+                with bg_worker_lock:
+                    vault_knowledge = new_vk
+                    existing_tks = {str(s.get("ticker") or "").upper() for s in portfolio}
+                    for item in portfolio_snapshot:
+                        tk_new = str(item.get("ticker") or "").upper()
+                        if tk_new and tk_new not in existing_tks:
+                            portfolio.append(item)
+                            existing_tks.add(tk_new)
             except urllib.error.HTTPError as ve:
                 err_snippet = ""
                 try:
@@ -3529,13 +3439,25 @@ def main(duration_minutes=0):
                 print(f"[WARN] Periodic vault sync check error: {ve} {err_snippet}")
             except Exception as ve:
                 print(f"[WARN] Periodic vault sync check error: {ve}")
+            if time.time() < end_time - 120:
+                try:
+                    import import_worker
+                    import_worker.process_queued_imports(
+                        config,
+                        deadline=end_time - 45,
+                        max_jobs=2,
+                    )
+                except Exception as iwe:
+                    print(f"[WARN] Cloud import queue check error: {iwe}")
             if time.time() < end_time - 240:
                 try:
                     import stockanalysis_transcripts
+                    with bg_worker_lock:
+                        sa_portfolio = list(portfolio)
                     stockanalysis_transcripts.sync_stockanalysis_transcripts(
                         access_token,
                         config,
-                        portfolio,
+                        sa_portfolio,
                         send_pushplus_fn=send_pushplus,
                         deadline=end_time - 45,
                         max_items=2,
@@ -3545,10 +3467,12 @@ def main(duration_minutes=0):
             if time.time() < end_time - 300:
                 try:
                     import webcast_pipeline
+                    with bg_worker_lock:
+                        wc_portfolio = list(portfolio)
                     webcast_pipeline.process_queued_desk_webcasts(
                         access_token,
                         config,
-                        portfolio,
+                        wc_portfolio,
                         send_pushplus_fn=send_pushplus,
                         deadline=end_time - 35,
                     )
@@ -3565,6 +3489,9 @@ def main(duration_minutes=0):
                 if now_t - last_rss_sec_check >= news_interval:
                     last_rss_sec_check = now_t
                     collected_events = []
+                    with bg_worker_lock:
+                        cur_portfolio = list(portfolio)
+                        cur_vk = vault_knowledge
 
                     # 并发抓取全部持仓标的 SEC + Yahoo（将 11 只标的串行耗时由 ~15s 压至 ~2.5s）
                     if (sched["is_sec_open_window"] or sched["is_high_freq_window"]) and not cik_map:
@@ -3573,10 +3500,10 @@ def main(duration_minutes=0):
                     with ThreadPoolExecutor(max_workers=6) as pool:
                         futs = []
                         if sched["is_sec_open_window"] or sched["is_high_freq_window"]:
-                            for stock in portfolio:
+                            for stock in cur_portfolio:
                                 cik = cik_map.get(stock["ticker"])
                                 futs.append(pool.submit(fetch_sec_edgar_events, stock, cik, 36))
-                        for stock in portfolio:
+                        for stock in cur_portfolio:
                             futs.append(pool.submit(fetch_yahoo_direct_news, stock, 36))
                         for fut in as_completed(futs):
                             try:
@@ -3586,22 +3513,24 @@ def main(duration_minutes=0):
                                 print(f"[WARN] Parallel feed fetch error: {fe}")
 
                     if os.environ.get("ENABLE_GMAIL_IMAP", "0") == "1":
-                        gmail_ev = fetch_gmail_imap_events(config, portfolio, processed_ids, max_age_hours=24)
+                        gmail_ev = fetch_gmail_imap_events(config, cur_portfolio, processed_ids, max_age_hours=24)
                         collected_events.extend(gmail_ev)
 
                     if now_t - last_media_rss_check >= 180:
                         last_media_rss_check = now_t
-                        bc_ev = fetch_biocentury_rss_events(portfolio, processed_ids, max_age_hours=28)
+                        bc_ev = fetch_biocentury_rss_events(cur_portfolio, processed_ids, max_age_hours=28)
                         collected_events.extend(bc_ev)
                         try:
                             radar_evs = fetch_external_competitor_radar_events(
-                                portfolio,
+                                cur_portfolio,
                                 processed_ids,
                                 cik_map=cik_map if (sched["is_sec_open_window"] or sched["is_high_freq_window"]) else None,
                                 max_age_hours=24,
                             )
-                            ind_radar_evs = match_industry_items_to_radars(bc_ev, portfolio, processed_ids)
+                            ind_radar_evs = match_industry_items_to_radars(bc_ev, cur_portfolio, processed_ids)
                             for rev in radar_evs + ind_radar_evs:
+                                if time.time() >= end_time:
+                                    break
                                 if rev["id"] not in processed_ids:
                                     for ent in (rev.get("_radar_matches") or []):
                                         process_competitor_radar_event(
@@ -3613,17 +3542,20 @@ def main(duration_minutes=0):
                     # 官方一手事件优先处理，防止第三方报道抢跑
                     collected_events.sort(key=lambda x: 0 if is_official_event(x) else 1)
                     for ev in collected_events:
-                        if is_official_event(ev) and ev.get("ticker"):
-                            recent_official_syms.add(str(ev["ticker"]).upper())
+                        if time.time() >= end_time:
+                            break
+                        ev_tk = str((ev.get("stock") or {}).get("ticker") or ev.get("ticker") or "").upper()
+                        if is_official_event(ev) and ev_tk:
+                            recent_official_syms.add(ev_tk)
                         if ev["id"] not in processed_ids:
-                            process_single_event(ev, config, access_token, vault_knowledge, processed_ids, processed_titles)
+                            process_single_event(ev, config, access_token, cur_vk, processed_ids, processed_titles)
 
-                    if now_t - last_intraday_check >= 1800:
+                    if now_t - last_intraday_check >= 1800 and time.time() < end_time - 15:
                         last_intraday_check = now_t
                         try:
                             import intraday_sentinel
                             intraday_sentinel.run_intraday_sentinel(
-                                portfolio,
+                                cur_portfolio,
                                 config,
                                 access_token,
                                 processed_ids,
@@ -3636,7 +3568,7 @@ def main(duration_minutes=0):
 
                     try:
                         import desk_bridge
-                        desk_bridge.record_ir_heartbeat([s.get("ticker") for s in portfolio if s.get("ticker")])
+                        desk_bridge.record_ir_heartbeat([s.get("ticker") for s in cur_portfolio if s.get("ticker")])
                     except Exception as hbe:
                         print(f"[WARN] Desk IR heartbeat failed: {hbe}")
 
@@ -3650,6 +3582,11 @@ def main(duration_minutes=0):
                 time.sleep(5)
             if bg_thread is not None and bg_thread.is_alive():
                 bg_thread.join(timeout=50)
+            try:
+                import desk_bridge
+                desk_bridge.flush_async_tasks(timeout=25)
+            except Exception as fbe:
+                print(f"[WARN] Desk async flush error: {fbe}")
             print("[INFO] Monitor run completed cleanly.")
         finally:
             trigger_next_github_relay(config)
@@ -3678,6 +3615,7 @@ def main(duration_minutes=0):
     gmail_ev = fetch_gmail_imap_events(config, portfolio, processed_ids, max_age_hours=24)
     all_events.extend(gmail_ev)
 
+    all_events.sort(key=lambda x: 0 if is_official_event(x) else 1)
     for ev in all_events[:5]:
         if ev["id"] not in processed_ids:
             process_single_event(ev, config, access_token, vault_knowledge, processed_ids, processed_titles)
@@ -3695,7 +3633,12 @@ def main(duration_minutes=0):
     # 5. 盘中突发技术异动 & 期权大单哨兵（仅美东常规盘中触发）
     try:
         import intraday_sentinel
-        off_syms = {str(ev.get("ticker") or "").upper() for ev in all_events if is_official_event(ev)}
+        off_syms = set(_TODAY_OFFICIAL_TICKERS)
+        for ev in all_events:
+            if is_official_event(ev):
+                tk = str((ev.get("stock") or {}).get("ticker") or ev.get("ticker") or "").upper()
+                if tk:
+                    off_syms.add(tk)
         intraday_sentinel.run_intraday_sentinel(
             portfolio,
             config,
@@ -3707,6 +3650,11 @@ def main(duration_minutes=0):
         )
     except Exception as is_err:
         print(f"[WARN] Single-pass intraday sentinel skipped: {is_err}")
+    try:
+        import desk_bridge
+        desk_bridge.flush_async_tasks(timeout=20)
+    except Exception as fbe:
+        print(f"[WARN] Single-pass desk flush skipped: {fbe}")
 
 
 if __name__ == "__main__":

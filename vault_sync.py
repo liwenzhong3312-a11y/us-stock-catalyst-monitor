@@ -27,39 +27,16 @@ import urllib.request
 import xml.etree.ElementTree as ET
 import zipfile
 
+import gemini_client
+
 SPREADSHEET_ID = os.environ.get(
     "SPREADSHEET_ID", "1pIKfEy9UNPs32W5gBFJu3N5doqU-SKCvIBDjX-TMwGQ"
 )
 
-VAULT_MODELS = [
-    "gemini-3-flash-preview",
-    "gemini-3.5-flash-lite",
-    "gemini-3.1-flash-lite",
-    "gemini-flash-lite-latest",
-    "gemini-3.5-flash",
-    "gemini-4-hydrogen",
-]
+VAULT_MODELS = gemini_client.FAST_MODELS
+VAULT_DEEP_MODELS = gemini_client.DEEP_MODELS
+VAULT_ANALYST_MODELS = gemini_client.ANALYST_MODELS
 
-VAULT_DEEP_MODELS = [
-    "gemini-3-flash-preview",
-    "gemini-3.5-flash-lite",
-    "gemini-3.1-flash-lite",
-    "gemini-flash-lite-latest",
-    "gemini-3.5-flash",
-    "gemini-4-hydrogen",
-]
-
-VAULT_ANALYST_MODELS = [
-    "gemini-3-flash-preview",
-    "gemini-3.5-flash-lite",
-    "gemini-3.1-flash-lite",
-    "gemini-flash-lite-latest",
-    "gemini-3.5-flash",
-    "gemini-4-hydrogen",
-]
-
-_KEY_INDEX = 0
-_MODEL_COOLDOWN_UNTIL = {}
 _FAILED_FILE_IDS_THIS_PROCESS = set()
 _VAULT_STATIC_CACHE = {"root": None, "sync_folder": None, "study_folder": None}
 
@@ -71,14 +48,7 @@ class TranslationCheckpointPaused(Exception):
 
 def parse_api_keys(raw_key_str):
     """解析单个或多个以逗号、分号或换行分隔的 Gemini API Key"""
-    if not raw_key_str:
-        return []
-    keys = [
-        k.strip()
-        for k in re.split(r"[,，;\n\r\s]+", str(raw_key_str))
-        if k.strip() and not k.strip().startswith("请")
-    ]
-    return list(dict.fromkeys(keys))
+    return gemini_client.parse_api_keys(raw_key_str)
 
 
 def http_json(url, method="GET", headers=None, payload=None, timeout=60):
@@ -127,7 +97,8 @@ def http_json(url, method="GET", headers=None, payload=None, timeout=60):
 
 
 def drive_find_or_create_folder(access_token, name, parent_id=None):
-    q = f"mimeType='application/vnd.google-apps.folder' and name='{name}' and trashed=false"
+    safe_name = str(name or "").replace("\\", "\\\\").replace("'", "\\'")
+    q = f"mimeType='application/vnd.google-apps.folder' and name='{safe_name}' and trashed=false"
     if parent_id:
         q += f" and '{parent_id}' in parents"
     url = "https://www.googleapis.com/drive/v3/files?" + urllib.parse.urlencode(
@@ -327,12 +298,9 @@ def _resolve_stock_subfolders(access_token, stock_folder_id, prefetched_subs=Non
             f"mimeType='application/vnd.google-apps.folder' and "
             f"'{stock_folder_id}' in parents and trashed=false"
         )
-        url_sub = "https://www.googleapis.com/drive/v3/files?" + urllib.parse.urlencode(
-            {"q": q_sub, "fields": "files(id,name,webViewLink)", "pageSize": 50}
+        subs = _drive_list_paginated(
+            access_token, q_sub, "files(id,name,webViewLink)", page_size=100
         )
-        subs = http_json(
-            url_sub, headers={"Authorization": f"Bearer {access_token}"}
-        ).get("files", [])
 
     f_internal = None
     f_external = None
@@ -545,7 +513,7 @@ def ensure_vault_folders(access_token, portfolio, api_keys=None, auto_discover_n
             try:
                 chk_url = (
                     f"https://sheets.googleapis.com/v4/spreadsheets/{SPREADSHEET_ID}"
-                    f"/values/{urllib.parse.quote('Portfolio!A2:A200')}"
+                    f"/values/{urllib.parse.quote('Portfolio!A2:A')}"
                 )
                 chk_rows = http_json(chk_url, headers={"Authorization": f"Bearer {access_token}"}).get("values", [])
                 for row in chk_rows:
@@ -619,16 +587,13 @@ def list_folder_files(access_token, folder_id):
         f"'{folder_id}' in parents and "
         f"mimeType != 'application/vnd.google-apps.folder' and trashed=false"
     )
-    url = "https://www.googleapis.com/drive/v3/files?" + urllib.parse.urlencode(
-        {
-            "q": q,
-            "fields": "files(id,name,mimeType,createdTime,modifiedTime,size,webViewLink)",
-            "orderBy": "modifiedTime desc",
-            "pageSize": 200,
-        }
+    return _drive_list_paginated(
+        access_token,
+        q,
+        "files(id,name,mimeType,createdTime,modifiedTime,size,webViewLink)",
+        order_by="modifiedTime desc",
+        page_size=200,
     )
-    res = http_json(url, headers={"Authorization": f"Bearer {access_token}"})
-    return res.get("files", [])
 
 
 _MONTH_MAP = {
@@ -744,6 +709,7 @@ def _extract_date_and_clean_stem(fname, file_bytes=None, fmeta=None):
     if file_bytes:
         fname_low = fname.lower()
         if fname_low.endswith(".pdf") or file_bytes[:4] == b"%PDF":
+            doc = None
             try:
                 import pymupdf
 
@@ -804,6 +770,12 @@ def _extract_date_and_clean_stem(fname, file_bytes=None, fmeta=None):
                             return False, f"{yr:04d}-{mo:02d}-{dy:02d}", stem
             except Exception:
                 pass
+            finally:
+                if doc is not None:
+                    try:
+                        doc.close()
+                    except Exception:
+                        pass
         elif fname_low.endswith(".docx"):
             try:
                 docx_txt = extract_docx_text(file_bytes)[:2500]
@@ -876,7 +848,8 @@ def normalize_folder_filenames(access_token, files):
             )
         )
         raw_bytes = None
-        if not has_date_in_name:
+        fsize_probe = int(fmeta.get("size") or 0)
+        if not has_date_in_name and ext.lower() in (".pdf", ".docx") and fsize_probe <= 25 * 1024 * 1024:
             try:
                 raw_bytes = download_drive_file_bytes(access_token, fmeta)
             except Exception:
@@ -981,11 +954,13 @@ def convert_office_file_to_pdf_bytes(access_token, file_meta):
     temp_id = copy_info["id"]
     try:
         export_url = f"https://www.googleapis.com/drive/v3/files/{temp_id}/export?mimeType=application/pdf"
-        req_exp = urllib.request.Request(
-            export_url, headers={"Authorization": f"Bearer {access_token}"}
+        return _drive_urlopen_read(
+            lambda: urllib.request.Request(
+                export_url, headers={"Authorization": f"Bearer {access_token}"}
+            ),
+            timeout=60,
+            max_attempts=4,
         )
-        with urllib.request.urlopen(req_exp, timeout=60) as resp:
-            return resp.read()
     finally:
         try:
             del_req = urllib.request.Request(
@@ -1059,101 +1034,22 @@ def call_gemini_with_rotation(
     expect_json=False,
     deep_thinking=False,
     prefer_strongest=False,
+    deadline=None,
+    max_output_tokens=None,
 ):
-    """支持多 Key 自动轮询切换 + 原生 PDF 多模态输入的 Gemini 调用器"""
-    global _KEY_INDEX
-    keys = parse_api_keys(api_keys) if isinstance(api_keys, str) else list(api_keys)
-    if not keys:
-        return None, None
-
-    parts = []
-    if inline_bytes and inline_mime:
-        b64_data = base64.b64encode(inline_bytes).decode("ascii")
-        parts.append({"inlineData": {"mimeType": inline_mime, "data": b64_data}})
-    parts.append({"text": prompt})
-
-    now_ts = time.time()
-    if prefer_strongest:
-        base_models = VAULT_ANALYST_MODELS
-    elif deep_thinking:
-        base_models = VAULT_DEEP_MODELS
-    else:
-        base_models = VAULT_MODELS
-    active_models = [m for m in base_models if now_ts >= _MODEL_COOLDOWN_UNTIL.get(m, 0)]
-    if not active_models:
-        _MODEL_COOLDOWN_UNTIL.clear()
-        active_models = list(base_models)
-
-    for model in active_models:
-        rate_limit_hits = 0
-        overload_hits = 0
-        for attempt in range(len(keys)):
-            key = keys[(_KEY_INDEX + attempt) % len(keys)]
-            url = (
-                f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-                f"?key={urllib.parse.quote(key)}"
-            )
-            gen_cfg = {"temperature": 0.15}
-            if expect_json:
-                gen_cfg["responseMimeType"] = "application/json"
-            if deep_thinking:
-                if expect_json:
-                    gen_cfg["maxOutputTokens"] = 24576
-                if "gemini-4-hydrogen" in model or "gemini-3-flash" in model or "gemini-3.5-flash" in model:
-                    gen_cfg["thinkingConfig"] = {"thinkingBudget": 6144}
-
-            payload = {
-                "contents": [{"parts": parts}],
-                "generationConfig": gen_cfg,
-            }
-            if model == "gemini-4-hydrogen":
-                req_timeout = 28
-            elif model == "gemini-3.5-flash":
-                req_timeout = 20
-            else:
-                req_timeout = 90
-            try:
-                resp = http_json(url, method="POST", payload=payload, timeout=req_timeout)
-                _KEY_INDEX = (_KEY_INDEX + attempt + 1) % len(keys)
-                candidates = resp.get("candidates", [])
-                if candidates and "content" in candidates[0]:
-                    c_parts = candidates[0]["content"].get("parts", [])
-                    text = "\n".join(
-                        p.get("text", "")
-                        for p in c_parts
-                        if p.get("text") and not p.get("thought")
-                    ).strip()
-                    if text:
-                        return text, model
-            except urllib.error.HTTPError as e:
-                print(f"[WARN] Gemini key#{attempt+1} model {model} HTTP {e.code}: {e}")
-                if e.code == 404:
-                    _MODEL_COOLDOWN_UNTIL[model] = float("inf")
-                    break
-                if e.code in (429, 503):
-                    rate_limit_hits += 1
-                    if e.code == 503:
-                        overload_hits += 1
-                        fast_limit = 1 if model in ("gemini-4-hydrogen", "gemini-3.5-flash") else 2
-                        if overload_hits >= fast_limit:
-                            _MODEL_COOLDOWN_UNTIL[model] = time.time() + 180
-                            print(f"[INFO] Vault fast-cooling overloaded model {model} for 180s.")
-                            break
-                    time.sleep(0.3)
-                    continue
-            except Exception as e:
-                print(f"[WARN] Gemini key#{attempt+1} model {model} error: {e}")
-                if isinstance(e, TimeoutError) or "timed out" in str(e).lower():
-                    overload_hits += 1
-                    fast_limit = 1 if model in ("gemini-4-hydrogen", "gemini-3.5-flash") else 2
-                    if overload_hits >= fast_limit:
-                        _MODEL_COOLDOWN_UNTIL[model] = time.time() + 180
-                        print(f"[INFO] Vault fast-cooling overloaded model {model} for 180s.")
-                        break
-        if rate_limit_hits >= len(keys):
-            _MODEL_COOLDOWN_UNTIL[model] = time.time() + 180
-            print(f"[INFO] Vault cooling down rate-limited model {model} for 180s.")
-    return None, None
+    """支持多 Key 自动轮询切换 + 原生 PDF 多模态输入的 Gemini 调用器（委托统一线程安全池）"""
+    return gemini_client.call_gemini(
+        api_keys,
+        prompt,
+        inline_bytes=inline_bytes,
+        inline_mime=inline_mime,
+        expect_json=expect_json,
+        deep_thinking=deep_thinking,
+        prefer_strongest=prefer_strongest,
+        max_output_tokens=max_output_tokens or (24576 if (deep_thinking and expect_json) else 16384),
+        thinking_budget=6144 if deep_thinking else None,
+        deadline=deadline,
+    )
 
 
 def split_pdf_chunks(pdf_bytes, pages_per_chunk=6, max_chunks=8):
@@ -1604,238 +1500,293 @@ def translate_pdf_preserve_layout_side_by_side(
 
     src_doc = pymupdf.open(stream=raw_pdf_bytes, filetype="pdf")
     trans_doc = pymupdf.open(stream=raw_pdf_bytes, filetype="pdf")
+    dual_doc = None
+    try:
+        all_page_items = {}
+        payload_blocks = []
+        for pno in range(len(trans_doc)):
+            items = _extract_page_translatable_blocks(trans_doc[pno])
+            all_page_items[pno] = items
+            for it in items:
+                payload_blocks.append((f"P{pno}_{it['id']}", it["text"]))
 
-    all_page_items = {}
-    payload_blocks = []
-    for pno in range(len(trans_doc)):
-        items = _extract_page_translatable_blocks(trans_doc[pno])
-        all_page_items[pno] = items
-        for it in items:
-            payload_blocks.append((f"P{pno}_{it['id']}", it["text"]))
+        if not payload_blocks:
+            # 若为纯扫描图片 PDF（无可提取文本块），回退到多模态拆解并仅对右页叠加说明
+            summary, bilingual_md = translate_and_extract_pdf(
+                api_keys, stock, role_type, file_name, raw_pdf_bytes
+            )
+            return None, summary, bilingual_md
 
-    if not payload_blocks:
-        # 若为纯扫描图片 PDF（无可提取文本块），回退到多模态拆解并仅对右页叠加说明
-        summary, bilingual_md = translate_and_extract_pdf(
-            api_keys, stock, role_type, file_name, raw_pdf_bytes
-        )
-        return None, summary, bilingual_md
-
-    # 按字符上限 (<= 10000 字符) 与块数上限 (<= 110 块) 智能动态分批，大幅减少 API 请求次数并加快长文档处理速度
-    batches = []
-    cur_batch = []
-    cur_chars = 0
-    for k, txt in payload_blocks:
-        item_len = len(txt) + 16
-        if cur_batch and (len(cur_batch) >= 110 or cur_chars + item_len > 10000):
+        # 按字符上限 (<= 10000 字符) 与块数上限 (<= 110 块) 智能动态分批，大幅减少 API 请求次数并加快长文档处理速度
+        batches = []
+        cur_batch = []
+        cur_chars = 0
+        for k, txt in payload_blocks:
+            item_len = len(txt) + 16
+            if cur_batch and (len(cur_batch) >= 110 or cur_chars + item_len > 10000):
+                batches.append(cur_batch)
+                cur_batch = []
+                cur_chars = 0
+            cur_batch.append((k, txt))
+            cur_chars += item_len
+        if cur_batch:
             batches.append(cur_batch)
-            cur_batch = []
-            cur_chars = 0
-        cur_batch.append((k, txt))
-        cur_chars += item_len
-    if cur_batch:
-        batches.append(cur_batch)
 
-    if deadline is not None and len(batches) > 35 and not checkpoint_ctx:
-        raise RuntimeError(
-            f"Oversized PDF skipped in cloud 14-min job ({len(batches)} batches > 35 limit, zero API calls spent): {file_name}"
+        if deadline is not None and len(batches) > 35 and not checkpoint_ctx:
+            raise RuntimeError(
+                f"Oversized PDF skipped in cloud 14-min job ({len(batches)} batches > 35 limit, zero API calls spent): {file_name}"
+            )
+
+        trans_map = {}
+        ckpt_file_id = None
+        ckpt_token = (checkpoint_ctx or {}).get("access_token")
+        ckpt_folder_id = (checkpoint_ctx or {}).get("folder_id")
+        ckpt_source_id = (checkpoint_ctx or {}).get("file_id")
+        ckpt_source_mtime = (checkpoint_ctx or {}).get("modified_time") or ""
+        ckpt_fname = f"_temp_trans_ckpt_{ckpt_source_id}.json" if ckpt_source_id else ""
+        if ckpt_token and ckpt_folder_id and ckpt_fname:
+            try:
+                ckpt_meta = _drive_find_file_by_name(ckpt_token, ckpt_folder_id, ckpt_fname)
+                if ckpt_meta:
+                    ckpt_file_id = ckpt_meta["id"]
+                    ckpt_bytes = download_drive_file_bytes(ckpt_token, ckpt_meta)
+                    ckpt_data = json.loads(ckpt_bytes.decode("utf-8", errors="replace"))
+                    version_ok = (
+                        (not ckpt_source_mtime or ckpt_data.get("source_modified_time", ckpt_source_mtime) == ckpt_source_mtime)
+                        and int(ckpt_data.get("total_blocks") or len(payload_blocks)) == len(payload_blocks)
+                    )
+                    if version_ok and isinstance(ckpt_data.get("trans_map"), dict):
+                        trans_map.update(ckpt_data["trans_map"])
+                        print(
+                            f"[INFO] Resumed checkpoint for {file_name}: {len(trans_map)}/{len(payload_blocks)} blocks already translated"
+                        )
+                    else:
+                        print(f"[INFO] Invalidated stale checkpoint for {file_name} (source modified or block count changed)")
+            except Exception as ce:
+                print(f"[WARN] Could not load checkpoint for {file_name}, starting fresh: {ce}")
+
+        def _ckpt_payload():
+            return {
+                "file_name": file_name,
+                "total_batches": len(batches),
+                "total_blocks": len(payload_blocks),
+                "source_modified_time": ckpt_source_mtime,
+                "trans_map": trans_map,
+            }
+
+        def _build_trans_prompt(sub_batch):
+            inp = "\n".join(f"<<<{k}>>>\n{txt}" for k, txt in sub_batch)
+            return (
+                f"你是一位华尔街顶级生物医药分析师与专业同声传译。当前正在原位翻译 {stock['ticker']} ({stock['company']}) 的【{role_type}】文献（{file_name}）。\n"
+                "请将以下带有 <<<ID>>> 标记的 PDF 英文文本块逐一完整精准地翻译为简体中文。\n"
+                "核心要求：\n"
+                "1. 必须保留原有的每个 <<<ID>>> 标记（格式严格为 <<<ID>>> 独占一行，紧跟对应的中文译文），严禁漏掉任何一个 ID，严禁输出任何开场白或额外解释！\n"
+                "2. 严禁浓缩、严禁删减任何句子或临床数据，保留所有临床试验名称、药物名称、靶点、数字、货币符号。\n"
+                "3. 纯人名与邮箱地址保持英文原样，职位、部门、表头、图表标题、免责声明等全部译为简明精准的中文。\n\n"
+                f"{inp}"
+            )
+
+        _TAG_PAT = re.compile(
+            r"(?:\*{0,2})<<<\s*(P\d+_\d+)\s*>>>(?:\*{0,2})\s*([\s\S]*?)(?=(?:\*{0,2}<<<\s*P\d+_\d+\s*>>>)|\Z)"
         )
 
-    trans_map = {}
-    ckpt_file_id = None
-    ckpt_token = (checkpoint_ctx or {}).get("access_token")
-    ckpt_folder_id = (checkpoint_ctx or {}).get("folder_id")
-    ckpt_source_id = (checkpoint_ctx or {}).get("file_id")
-    ckpt_fname = f"_temp_trans_ckpt_{ckpt_source_id}.json" if ckpt_source_id else ""
-    if ckpt_token and ckpt_folder_id and ckpt_fname:
-        try:
-            ckpt_meta = _drive_find_file_by_name(ckpt_token, ckpt_folder_id, ckpt_fname)
-            if ckpt_meta:
-                ckpt_file_id = ckpt_meta["id"]
-                ckpt_bytes = download_drive_file_bytes(ckpt_token, ckpt_meta)
-                ckpt_data = json.loads(ckpt_bytes.decode("utf-8", errors="replace"))
-                if isinstance(ckpt_data.get("trans_map"), dict):
-                    trans_map.update(ckpt_data["trans_map"])
-                    print(
-                        f"[INFO] Resumed checkpoint for {file_name}: {len(trans_map)}/{len(payload_blocks)} blocks already translated"
+        new_batches_this_run = 0
+        for b_idx, batch in enumerate(batches):
+            missing_in_batch = [(k, txt) for k, txt in batch if k not in trans_map]
+            if not missing_in_batch:
+                continue
+            if checkpoint_ctx:
+                if deadline and time.time() > deadline - 55:
+                    if new_batches_this_run > 0 and ckpt_token and ckpt_folder_id and ckpt_fname:
+                        try:
+                            ckpt_file_id = _drive_upsert_json_file(
+                                ckpt_token,
+                                ckpt_folder_id,
+                                ckpt_fname,
+                                _ckpt_payload(),
+                                existing_file_id=ckpt_file_id,
+                            )
+                        except Exception as se:
+                            print(f"[WARN] Failed saving checkpoint for {file_name}: {se}")
+                    done_cnt = sum(1 for b in batches if all(k in trans_map for k, _ in b))
+                    raise TranslationCheckpointPaused(
+                        f"Saved checkpoint {done_cnt}/{len(batches)} batches for {file_name}"
                     )
-        except Exception as ce:
-            print(f"[WARN] Could not load checkpoint for {file_name}, starting fresh: {ce}")
+            elif deadline and time.time() > deadline:
+                raise TimeoutError(
+                    f"Approaching job time limit on batch {b_idx+1}/{len(batches)} for {file_name}"
+                )
 
-    new_batches_this_run = 0
-    for b_idx, batch in enumerate(batches):
-        if all(k in trans_map for k, _ in batch):
-            continue
-        if checkpoint_ctx:
-            if deadline and time.time() > deadline - 55:
-                if new_batches_this_run > 0 and ckpt_token and ckpt_folder_id and ckpt_fname:
+            resp_text, used_model, finish_reason = gemini_client.call_gemini(
+                api_keys,
+                _build_trans_prompt(missing_in_batch),
+                expect_json=False,
+                deep_thinking=False,
+                max_output_tokens=16384,
+                deadline=deadline,
+                return_meta=True,
+            )
+            if not resp_text:
+                if checkpoint_ctx and new_batches_this_run > 0 and ckpt_token and ckpt_folder_id and ckpt_fname:
                     try:
                         ckpt_file_id = _drive_upsert_json_file(
                             ckpt_token,
                             ckpt_folder_id,
                             ckpt_fname,
-                            {"file_name": file_name, "total_batches": len(batches), "trans_map": trans_map},
+                            _ckpt_payload(),
                             existing_file_id=ckpt_file_id,
                         )
-                    except Exception as se:
-                        print(f"[WARN] Failed saving checkpoint for {file_name}: {se}")
-                done_cnt = sum(1 for b in batches if all(k in trans_map for k, _ in b))
-                raise TranslationCheckpointPaused(
-                    f"Saved checkpoint {done_cnt}/{len(batches)} batches for {file_name}"
+                    except Exception:
+                        pass
+                raise RuntimeError(
+                    f"Gemini API returned empty response on batch {b_idx+1}/{len(batches)} for {file_name}; aborting to prevent untranslated PDF"
                 )
-        elif deadline and time.time() > deadline:
-            raise TimeoutError(
-                f"Approaching job time limit on batch {b_idx+1}/{len(batches)} for {file_name}"
+            matches = _TAG_PAT.findall(resp_text)
+            for k, v in matches:
+                trans_map[k.strip()] = v.strip()
+
+            # 若出现 MAX_TOKENS 截断或单批匹配率 < 80%，在时间充裕时自动二分拆小批补译缺失块
+            still_missing = [(k, txt) for k, txt in missing_in_batch if k not in trans_map]
+            if (
+                still_missing
+                and (finish_reason == "MAX_TOKENS" or len(matches) < max(1, int(len(missing_in_batch) * 0.8)))
+                and (deadline is None or deadline - time.time() > 65)
+            ):
+                mid = max(1, len(still_missing) // 2)
+                for sub_b in (still_missing[:mid], still_missing[mid:]):
+                    if not sub_b:
+                        continue
+                    sub_resp, _ = call_gemini_with_rotation(
+                        api_keys, _build_trans_prompt(sub_b), expect_json=False, deep_thinking=False, deadline=deadline
+                    )
+                    if sub_resp:
+                        for sk, sv in _TAG_PAT.findall(sub_resp):
+                            trans_map[sk.strip()] = sv.strip()
+
+            new_batches_this_run += 1
+            print(
+                f"[INFO] Translated batch {b_idx+1}/{len(batches)} ({len(matches)}/{len(missing_in_batch)} blocks) via {used_model} for {file_name}"
             )
-        input_str = "\n".join(f"<<<{k}>>>\n{txt}" for k, txt in batch)
-        prompt = (
-            f"你是一位华尔街顶级生物医药分析师与专业同声传译。当前正在原位翻译 {stock['ticker']} ({stock['company']}) 的【{role_type}】文献（{file_name}）。\n"
-            "请将以下带有 <<<ID>>> 标记的 PDF 英文文本块逐一完整精准地翻译为简体中文。\n"
-            "核心要求：\n"
-            "1. 必须保留原有的每个 <<<ID>>> 标记（格式严格为 <<<ID>>> 独占一行，紧跟对应的中文译文），严禁漏掉任何一个 ID，严禁输出任何开场白或额外解释！\n"
-            "2. 严禁浓缩、严禁删减任何句子或临床数据，保留所有临床试验名称、药物名称、靶点、数字、货币符号。\n"
-            "3. 纯人名与邮箱地址保持英文原样，职位、部门、表头、图表标题、免责声明等全部译为简明精准的中文。\n\n"
-            f"{input_str}"
-        )
-        resp_text, used_model = call_gemini_with_rotation(
-            api_keys, prompt, expect_json=False, deep_thinking=False
-        )
-        if not resp_text:
-            if checkpoint_ctx and new_batches_this_run > 0 and ckpt_token and ckpt_folder_id and ckpt_fname:
+            if checkpoint_ctx and new_batches_this_run % 6 == 0 and ckpt_token and ckpt_folder_id and ckpt_fname:
                 try:
                     ckpt_file_id = _drive_upsert_json_file(
                         ckpt_token,
                         ckpt_folder_id,
                         ckpt_fname,
-                        {"file_name": file_name, "total_batches": len(batches), "trans_map": trans_map},
+                        _ckpt_payload(),
                         existing_file_id=ckpt_file_id,
                     )
+                except Exception as se:
+                    print(f"[WARN] Periodic checkpoint save failed for {file_name}: {se}")
+
+        min_required = max(1, int(len(payload_blocks) * 0.78))
+        if len(trans_map) < min_required:
+            raise RuntimeError(
+                f"Insufficient translated blocks ({len(trans_map)}/{len(payload_blocks)}) for {file_name}; aborting upload"
+            )
+
+        for pno, items in all_page_items.items():
+            page = trans_doc[pno]
+            for it in items:
+                key = f"P{pno}_{it['id']}"
+                cn = trans_map.get(key, "").strip()
+                if not cn or cn == it["text"].strip():
+                    continue
+                for rrect in it["redact_rects"]:
+                    rx0, ry0, rx1, ry1 = rrect
+                    rh = max(1.0, ry1 - ry0)
+                    pad_y = min(1.5, rh * 0.18)
+                    page.add_redact_annot(
+                        pymupdf.Rect(rx0, ry0 + pad_y, rx1, ry1 - pad_y), fill=False
+                    )
+            page.apply_redactions(
+                images=pymupdf.PDF_REDACT_IMAGE_NONE,
+                graphics=pymupdf.PDF_REDACT_LINE_ART_NONE,
+            )
+            for it in items:
+                key = f"P{pno}_{it['id']}"
+                cn = trans_map.get(key, "").strip()
+                if not cn or cn == it["text"].strip():
+                    continue
+                x0, y0, x1, y1 = it["bbox"]
+                if it["align"] == "right":
+                    rect = pymupdf.Rect(
+                        max(10.0, x0 - 30.0),
+                        max(0, y0 - 1.5),
+                        x1 + 2.0,
+                        min(page.rect.height - 2, y1 + 3.0),
+                    )
+                else:
+                    rect = pymupdf.Rect(
+                        x0,
+                        max(0, y0 - 1.5),
+                        it["max_x1"],
+                        min(page.rect.height - 2, y1 + 3.0),
+                    )
+                esc_cn = html.escape(cn).replace("\n", "<br/>")
+                weight = "bold" if it["bold"] else "normal"
+                font_sz = max(5.5, min(16.0, it["size"] * 0.94))
+                css = (
+                    f"* {{ font-family: sans-serif; font-size: {font_sz:.1f}pt; "
+                    f"color: {it['color']}; font-weight: {weight}; text-align: {it['align']}; line-height: 1.24; margin: 0; padding: 0; }}"
+                )
+                page.insert_htmlbox(rect, f"<div>{esc_cn}</div>", css=css, scale_low=0.35)
+
+        dual_doc = pymupdf.open()
+        for pno in range(len(src_doc)):
+            r = src_doc[pno].rect
+            w, h = r.width, r.height
+            out_page = dual_doc.new_page(width=w * 2, height=h)
+            out_page.show_pdf_page(pymupdf.Rect(0, 0, w, h), src_doc, pno)
+            out_page.show_pdf_page(pymupdf.Rect(w, 0, w * 2, h), trans_doc, pno)
+            out_page.draw_line(
+                pymupdf.Point(w, 0),
+                pymupdf.Point(w, h),
+                color=(0.75, 0.78, 0.82),
+                width=1.0,
+            )
+
+        try:
+            dual_doc.subset_fonts()
+        except Exception:
+            pass
+        dual_pdf_bytes = dual_doc.tobytes(garbage=4, deflate=True, deflate_fonts=True)
+
+        # 提炼核心摘要供 Vault 表格与微信推送展示，并保留完整含数字的净化原文供研究台拆解
+        sample_cn = "\n".join(
+            trans_map.get(k, "") for k, _ in payload_blocks[:45] if trans_map.get(k)
+        )[:12000]
+        full_cn_text = "\n".join(
+            trans_map.get(k, "") for k, _ in payload_blocks if trans_map.get(k)
+        )[:24000]
+        clean_source_text = ""
+        try:
+            import desk_bridge
+            clean_source_text = desk_bridge.extract_clean_pdf_text_for_desk(
+                src_doc, max_chars=34000
+            )
+        except Exception:
+            clean_source_text = ""
+
+        summary_input = (clean_source_text[:12000] if clean_source_text else sample_cn)
+        summary_prompt = (
+            f"请根据以下 {stock['ticker']} ({stock['company']}) 的【{role_type}】（{file_name}）内容，"
+            f"用 280 字以内精炼概括核心增量变化、关键估值/财务数字（如目标价、峰值、PoS、现金）、临床数据/里程碑与预期基准"
+            f"（保留具体数字，严禁敏感交易荐股词汇与空洞套话）：\n\n{summary_input}"
+        )
+        summary_text, _ = call_gemini_with_rotation(
+            api_keys, summary_prompt, expect_json=False, deep_thinking=False, deadline=deadline
+        )
+        if checkpoint_ctx is not None and ckpt_file_id:
+            checkpoint_ctx["resolved_ckpt_id"] = ckpt_file_id
+        return dual_pdf_bytes, (summary_text or sample_cn[:350]), (clean_source_text or full_cn_text)
+    finally:
+        for _d in (dual_doc, trans_doc, src_doc):
+            if _d is not None:
+                try:
+                    _d.close()
                 except Exception:
                     pass
-            raise RuntimeError(
-                f"Gemini API returned empty response on batch {b_idx+1}/{len(batches)} for {file_name}; aborting to prevent untranslated PDF"
-            )
-        matches = re.findall(
-            r"<<<(P\d+_\d+)>>>\s*([\s\S]*?)(?=(?:<<<P\d+_\d+>>>)|\Z)", resp_text
-        )
-        for k, v in matches:
-            trans_map[k.strip()] = v.strip()
-        new_batches_this_run += 1
-        print(
-            f"[INFO] Translated batch {b_idx+1}/{len(batches)} ({len(matches)}/{len(batch)} blocks) via {used_model} for {file_name}"
-        )
-        if checkpoint_ctx and new_batches_this_run % 6 == 0 and ckpt_token and ckpt_folder_id and ckpt_fname:
-            try:
-                ckpt_file_id = _drive_upsert_json_file(
-                    ckpt_token,
-                    ckpt_folder_id,
-                    ckpt_fname,
-                    {"file_name": file_name, "total_batches": len(batches), "trans_map": trans_map},
-                    existing_file_id=ckpt_file_id,
-                )
-            except Exception as se:
-                print(f"[WARN] Periodic checkpoint save failed for {file_name}: {se}")
-
-    min_required = max(1, int(len(payload_blocks) * 0.55))
-    if len(trans_map) < min_required:
-        raise RuntimeError(
-            f"Insufficient translated blocks ({len(trans_map)}/{len(payload_blocks)}) for {file_name}; aborting upload"
-        )
-
-    for pno, items in all_page_items.items():
-        page = trans_doc[pno]
-        for it in items:
-            key = f"P{pno}_{it['id']}"
-            cn = trans_map.get(key, "").strip()
-            if not cn or cn == it["text"].strip():
-                continue
-            for rrect in it["redact_rects"]:
-                rx0, ry0, rx1, ry1 = rrect
-                rh = max(1.0, ry1 - ry0)
-                pad_y = min(1.5, rh * 0.18)
-                page.add_redact_annot(
-                    pymupdf.Rect(rx0, ry0 + pad_y, rx1, ry1 - pad_y), fill=False
-                )
-        page.apply_redactions(
-            images=pymupdf.PDF_REDACT_IMAGE_NONE,
-            graphics=pymupdf.PDF_REDACT_LINE_ART_NONE,
-        )
-        for it in items:
-            key = f"P{pno}_{it['id']}"
-            cn = trans_map.get(key, "").strip()
-            if not cn or cn == it["text"].strip():
-                continue
-            x0, y0, x1, y1 = it["bbox"]
-            if it["align"] == "right":
-                rect = pymupdf.Rect(
-                    max(10.0, x0 - 30.0),
-                    max(0, y0 - 1.5),
-                    x1 + 2.0,
-                    min(page.rect.height - 2, y1 + 3.0),
-                )
-            else:
-                rect = pymupdf.Rect(
-                    x0,
-                    max(0, y0 - 1.5),
-                    it["max_x1"],
-                    min(page.rect.height - 2, y1 + 3.0),
-                )
-            esc_cn = html.escape(cn).replace("\n", "<br/>")
-            weight = "bold" if it["bold"] else "normal"
-            font_sz = max(5.5, min(16.0, it["size"] * 0.94))
-            css = (
-                f"* {{ font-family: sans-serif; font-size: {font_sz:.1f}pt; "
-                f"color: {it['color']}; font-weight: {weight}; text-align: {it['align']}; line-height: 1.24; margin: 0; padding: 0; }}"
-            )
-            page.insert_htmlbox(rect, f"<div>{esc_cn}</div>", css=css, scale_low=0.35)
-
-    dual_doc = pymupdf.open()
-    for pno in range(len(src_doc)):
-        r = src_doc[pno].rect
-        w, h = r.width, r.height
-        out_page = dual_doc.new_page(width=w * 2, height=h)
-        out_page.show_pdf_page(pymupdf.Rect(0, 0, w, h), src_doc, pno)
-        out_page.show_pdf_page(pymupdf.Rect(w, 0, w * 2, h), trans_doc, pno)
-        out_page.draw_line(
-            pymupdf.Point(w, 0),
-            pymupdf.Point(w, h),
-            color=(0.75, 0.78, 0.82),
-            width=1.0,
-        )
-
-    try:
-        dual_doc.subset_fonts()
-    except Exception:
-        pass
-    dual_pdf_bytes = dual_doc.tobytes(garbage=4, deflate=True, deflate_fonts=True)
-
-    # 提炼核心摘要供 Vault 表格与微信推送展示，并保留完整含数字的净化原文供研究台拆解
-    sample_cn = "\n".join(
-        trans_map.get(k, "") for k, _ in payload_blocks[:45] if trans_map.get(k)
-    )[:12000]
-    full_cn_text = "\n".join(
-        trans_map.get(k, "") for k, _ in payload_blocks if trans_map.get(k)
-    )[:24000]
-    clean_source_text = ""
-    try:
-        import desk_bridge
-        clean_source_text = desk_bridge.extract_clean_pdf_text_for_desk(
-            src_doc, max_chars=34000
-        )
-    except Exception:
-        clean_source_text = ""
-
-    summary_input = (clean_source_text[:12000] if clean_source_text else sample_cn)
-    summary_prompt = (
-        f"请根据以下 {stock['ticker']} ({stock['company']}) 的【{role_type}】（{file_name}）内容，"
-        f"用 280 字以内精炼概括核心增量变化、关键估值/财务数字（如目标价、峰值、PoS、现金）、临床数据/里程碑与预期基准"
-        f"（保留具体数字，严禁敏感交易荐股词汇与空洞套话）：\n\n{summary_input}"
-    )
-    summary_text, _ = call_gemini_with_rotation(
-        api_keys, summary_prompt, expect_json=False, deep_thinking=False
-    )
-    if ckpt_token and ckpt_file_id:
-        _drive_delete_file_safe(ckpt_token, ckpt_file_id)
-    return dual_pdf_bytes, (summary_text or sample_cn[:350]), (clean_source_text or full_cn_text)
 
 
 def upload_pdf_bytes_to_drive(
@@ -1895,7 +1846,7 @@ def create_bilingual_doc_and_pdf_in_drive(access_token, output_folder_id, base_t
     """
     利用 Google Drive 官方云端渲染引擎生成单一纯净的【中英对照PDF】：
     1. 临时将排版好的 HTML 导入为云端渲染实例
-    2. 调用 Drive Export API 直接导出为高质量中文排版 PDF 并存入 `03_中英对照译文与解析` 文件夹
+    2. 调用 Drive Export API 直接导出为高质量中文排版 PDF 并原位保存至目标文件夹
     3. 立即自动销毁临时在线文档实例，确保文件夹内只保留 1 份纯净的 PDF 文件！
     """
     boundary = "===AntigravityVaultBoundary==="
@@ -1988,7 +1939,7 @@ def create_bilingual_doc_and_pdf_in_drive(access_token, output_folder_id, base_t
 
 def load_vault_sheet_records(access_token):
     """读取 Google Sheet 中 Vault 标签页已处理的记录与按股票聚合的内外口径知识库"""
-    url = f"https://sheets.googleapis.com/v4/spreadsheets/{SPREADSHEET_ID}/values/Vault!A2:I500"
+    url = f"https://sheets.googleapis.com/v4/spreadsheets/{SPREADSHEET_ID}/values/Vault!A2:I"
     try:
         res = http_json(url, headers={"Authorization": f"Bearer {access_token}"})
         rows = res.get("values", [])
@@ -2253,6 +2204,8 @@ def sync_drive_vault(
                 )
                 processed_vault_ids.add(v_id)
                 processed_count += 1
+                if ckpt_ctx.get("resolved_ckpt_id"):
+                    _drive_delete_file_safe(access_token, ckpt_ctx["resolved_ckpt_id"])
                 continue
             elif is_pdf:
                 raw_bytes = download_drive_file_bytes(access_token, fmeta)
@@ -2409,6 +2362,7 @@ def sync_drive_vault(
                     "access_token": access_token,
                     "folder_id": study_folder["id"],
                     "file_id": fmeta["id"],
+                    "modified_time": fmeta.get("modifiedTime", ""),
                 }
                 dual_pdf_bytes = None
                 summary = ""
@@ -2482,6 +2436,8 @@ def sync_drive_vault(
                     )
                 processed_vault_ids.add(v_id)
                 processed_count += 1
+                if ckpt_ctx.get("resolved_ckpt_id"):
+                    _drive_delete_file_safe(access_token, ckpt_ctx["resolved_ckpt_id"])
             except TranslationCheckpointPaused as cp_err:
                 print(f"[INFO] Study library checkpoint paused (will auto-resume next pass): {cp_err}")
                 break

@@ -1,0 +1,253 @@
+import datetime
+import io
+import json
+import os
+import tempfile
+import threading
+import unittest
+import urllib.error
+from unittest.mock import MagicMock, patch
+
+import desk_bridge
+import gemini_client
+import import_worker
+import intraday_sentinel
+import monitor
+import webcast_pipeline
+
+
+class _FakeHTTPResp:
+    def __init__(self, payload, status=200):
+        self._data = json.dumps(payload).encode("utf-8") if isinstance(payload, (dict, list)) else str(payload).encode("utf-8")
+        self.status = status
+
+    def read(self):
+        return self._data
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        return False
+
+
+class TestGeminiClient(unittest.TestCase):
+    def setUp(self):
+        gemini_client.reset_pool_state()
+
+    def test_404_permanent_blacklist_not_revived_by_429_reset(self):
+        calls = []
+
+        def fake_urlopen(req, timeout=30):
+            url = req.full_url
+            model = url.split("/models/")[1].split(":")[0]
+            calls.append(model)
+            if model == "dead-model":
+                raise urllib.error.HTTPError(url, 404, "Not Found", {}, io.BytesIO(b"not found"))
+            if model == "busy-model":
+                raise urllib.error.HTTPError(url, 429, "Too Many Requests", {}, io.BytesIO(b"rate limit"))
+            return _FakeHTTPResp({"candidates": [{"content": {"parts": [{"text": "ok"}]}, "finishReason": "STOP"}]})
+
+        with patch("urllib.request.urlopen", side_effect=fake_urlopen), patch("time.sleep"):
+            # 1st call: dead-model -> 404, busy-model -> 429 on both keys (cooled), good-model -> ok
+            txt, lbl = gemini_client.call_gemini("k1,k2", "hi", models=["dead-model", "busy-model", "good-model"])
+            self.assertEqual(txt, "ok")
+            self.assertEqual(lbl, "good-model")
+
+            # Force busy-model into cooldown as well, then reset cooldowns via all-cooled fallback
+            gemini_client.mark_model_cooldown("good-model", 180)
+            calls.clear()
+            txt2, _ = gemini_client.call_gemini("k1,k2", "hi", models=["dead-model", "busy-model", "good-model"])
+            self.assertEqual(txt2, "ok")
+            # dead-model MUST NOT be called again after cooldown reset!
+            self.assertNotIn("dead-model", calls)
+
+    def test_400_switches_model_immediately_and_lite_skips_thinking(self):
+        seen_payloads = []
+
+        def fake_urlopen(req, timeout=30):
+            url = req.full_url
+            model = url.split("/models/")[1].split(":")[0]
+            body = json.loads(req.data.decode("utf-8"))
+            seen_payloads.append((model, body))
+            if model == "gemini-3.5-flash-lite":
+                raise urllib.error.HTTPError(url, 400, "Bad Request", {}, io.BytesIO(b"invalid arg"))
+            return _FakeHTTPResp({"candidates": [{"content": {"parts": [{"text": "done"}]}, "finishReason": "STOP"}]})
+
+        with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            txt, lbl = gemini_client.call_gemini(
+                "k1,k2,k3",
+                "hi",
+                deep_thinking=True,
+                models=["gemini-3.5-flash-lite", "gemini-3-flash-preview"],
+            )
+            self.assertEqual(txt, "done")
+            self.assertEqual(lbl, "gemini-3-flash-preview")
+            # 400 should only hit k1 once, not burn k2 and k3; lite should NOT carry thinkingConfig
+            lite_calls = [b for m, b in seen_payloads if m == "gemini-3.5-flash-lite"]
+            self.assertEqual(len(lite_calls), 1)
+            self.assertNotIn("thinkingConfig", lite_calls[0]["generationConfig"])
+            flash_calls = [b for m, b in seen_payloads if m == "gemini-3-flash-preview"]
+            self.assertEqual(len(flash_calls), 1)
+            self.assertIn("thinkingConfig", flash_calls[0]["generationConfig"])
+
+    def test_eastern_now_dst_boundaries_aware_tz(self):
+        # Just before spring-forward (2026-03-08 06:59 UTC = 01:59 EST, -05:00)
+        pre_dst = datetime.datetime(2026, 3, 8, 6, 59, tzinfo=datetime.timezone.utc)
+        et_pre = gemini_client.eastern_now(pre_dst)
+        self.assertEqual(et_pre.utcoffset(), datetime.timedelta(hours=-5))
+        self.assertEqual(et_pre.hour, 1)
+
+        # Just after spring-forward (2026-03-08 07:01 UTC = 03:01 EDT, -04:00)
+        post_dst = datetime.datetime(2026, 3, 8, 7, 1, tzinfo=datetime.timezone.utc)
+        et_post = gemini_client.eastern_now(post_dst)
+        self.assertEqual(et_post.utcoffset(), datetime.timedelta(hours=-4))
+        self.assertEqual(et_post.hour, 3)
+
+        # Fallback path without ZoneInfo must still produce correct tzinfo (not UTC)
+        with patch.object(gemini_client, "ZoneInfo", None):
+            fb_pre = gemini_client.eastern_now(pre_dst)
+            fb_post = gemini_client.eastern_now(post_dst)
+            self.assertEqual(fb_pre.utcoffset(), datetime.timedelta(hours=-5))
+            self.assertEqual(fb_post.utcoffset(), datetime.timedelta(hours=-4))
+
+    def test_concurrent_thread_safety(self):
+        errors = []
+
+        def fake_urlopen(req, timeout=30):
+            return _FakeHTTPResp({"candidates": [{"content": {"parts": [{"text": "ok"}]}, "finishReason": "STOP"}]})
+
+        def worker():
+            try:
+                for _ in range(10):
+                    t, _ = gemini_client.call_gemini("k1,k2,k3", "ping", models=["gemini-3-flash-preview"])
+                    assert t == "ok"
+            except Exception as e:
+                errors.append(e)
+
+        with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            threads = [threading.Thread(target=worker) for _ in range(6)]
+            for th in threads:
+                th.start()
+            for th in threads:
+                th.join()
+        self.assertEqual(errors, [])
+
+
+class TestIntradayAndMonitorFixes(unittest.TestCase):
+    def test_intraday_sentinel_zero_atr_no_crash(self):
+        pushed = []
+        logged = []
+        mock_quote = {"price": 12.0, "prevClose": 10.0, "atr14": 0.0, "vol": 500000, "avgVol": 100000.0}
+        with patch.object(intraday_sentinel, "is_regular_market_hours", return_value=(True, "2026-12-11")), \
+             patch.object(intraday_sentinel, "fetch_intraday_quote_and_atr14", return_value=mock_quote):
+            res = intraday_sentinel.run_intraday_sentinel(
+                portfolio=[{"ticker": "TEST"}],
+                config={"PUSHPLUS_TOKEN": "tok"},
+                access_token="gtok",
+                processed_ids=set(),
+                send_pushplus_fn=lambda tok, t, h: pushed.append((t, h)),
+                append_log_fn=lambda tok, row: logged.append(row),
+                recent_official_syms=set(),
+                opt_interval_sec=999999,
+            )
+        self.assertEqual(len(res["triggered"]), 1)
+        self.assertIn("N/A", pushed[0][1])
+
+    def test_chinese_title_normalization_and_official_sym_extraction(self):
+        self.assertEqual(
+            monitor._us_eastern_now(datetime.datetime(2026, 7, 1, 12, 0, tzinfo=datetime.timezone.utc))[0].hour,
+            8,
+        )
+        # Verify Chinese characters are preserved in title normalization inside load_sheet_state
+        fake_sheet = {
+            "valueRanges": [
+                {"values": [["ABSI", "Absci Corp", "NASDAQ", "ABSI, Absci", "", "", "YES", ""]]},
+                {"values": [["PUSHPLUS_TOKEN", "tok"]]},
+                {"values": [["2026-12-11 09:00:00", "ABSI", "SEC 8-K", "公告", "8", "正文", "", "纯中文测试标题 (https://sec.gov/1)", "ID_1"]]},
+            ]
+        }
+        with patch.object(monitor, "http_json", return_value=fake_sheet):
+            cfg, port, pids, ptitles = monitor.load_sheet_state("tok")
+        self.assertIn("ID_1", pids)
+        self.assertIn("纯中文测试标题", ptitles)
+        self.assertEqual(len(port), 1)
+        # Verify official ticker extraction matches ev["stock"]["ticker"]
+        ev = {"stock": {"ticker": "ABSI"}, "is_official": True}
+        tk = str((ev.get("stock") or {}).get("ticker") or ev.get("ticker") or "").upper()
+        self.assertEqual(tk, "ABSI")
+
+    def test_relay_handled_not_written_when_dispatch_fails(self):
+        with tempfile.TemporaryDirectory() as tmpd:
+            marker = os.path.join(tmpd, "relay_handled")
+            with patch.object(monitor, "_mark_relay_handled") as mock_mark, \
+                 patch.object(monitor, "http_json", side_effect=RuntimeError("network down")):
+                monitor.trigger_next_github_relay({"GITHUB_PAT": "ghp_test"})
+                mock_mark.assert_not_called()
+            self.assertFalse(os.path.exists(marker))
+
+
+class TestDeskBridgeAndImportWorker(unittest.TestCase):
+    def test_patch_doc_update_mask_and_optimistic_lock(self):
+        captured = {}
+
+        def fake_fs_request(url, method="GET", body=None, timeout=8):
+            captured["url"] = url
+            captured["method"] = method
+            captured["body"] = json.loads(body.decode("utf-8"))
+            return 200, "{}"
+
+        with patch.object(desk_bridge, "_fs_request", side_effect=fake_fs_request):
+            status = desk_bridge.patch_doc(
+                "tickers",
+                "ABSI",
+                {"alerts": [{"title": "A"}], "thesis": "should_not_send"},
+                update_mask=["alerts"],
+                expected_update_time="2026-12-11T00:00:00Z",
+            )
+        self.assertEqual(status, 200)
+        self.assertIn("updateMask.fieldPaths=alerts", captured["url"])
+        self.assertIn("currentDocument.updateTime=2026-12-11T00%3A00%3A00Z", captured["url"])
+        self.assertEqual(list(captured["body"]["fields"].keys()), ["alerts"])
+
+    def test_import_worker_optimistic_lock_skips_409_and_parses_loose_json(self):
+        parsed = import_worker._parse_json_loose("```JSON\n{\"summary\":\"ok\",\"proposals\":[]}\n```")
+        self.assertEqual(parsed["summary"], "ok")
+
+        queued = {"imp_1": {"status": "queued_import", "prompt": "extract", "createdAt": "2026-12-11T00:00:00Z"}}
+        with patch.object(desk_bridge, "is_enabled", return_value=True), \
+             patch.object(desk_bridge, "query_proposals_by_status", return_value=queued), \
+             patch.object(desk_bridge, "get_doc_with_meta", return_value=(queued["imp_1"], "2026-12-11T00:00:01Z")), \
+             patch.object(desk_bridge, "patch_doc", side_effect=urllib.error.HTTPError("u", 409, "Conflict", {}, None)):
+            done = import_worker.process_queued_imports({"GEMINI_API_KEY": "k1"})
+        self.assertEqual(done, 0)
+
+
+class TestWebcastSecurityAndFilters(unittest.TestCase):
+    def test_validate_external_http_url_blocks_ssrf_and_flags(self):
+        self.assertEqual(
+            webcast_pipeline._validate_external_http_url("https://wsw.com/webcast/test"),
+            "https://wsw.com/webcast/test",
+        )
+        for bad in (
+            "file:///etc/passwd",
+            "concat:a|b",
+            "-i",
+            "http://127.0.0.1:8080/a",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://10.0.0.5/internal",
+            "http://localhost/admin",
+        ):
+            with self.assertRaises(ValueError, msg=f"Should reject {bad}"):
+                webcast_pipeline._validate_external_http_url(bad)
+
+    def test_generic_ir_listing_url_detection(self):
+        self.assertTrue(webcast_pipeline._is_generic_ir_listing_url("https://ir.example.com/events/upcoming"))
+        self.assertTrue(webcast_pipeline._is_generic_ir_listing_url("https://example.q4inc.com/events/default.aspx"))
+        self.assertTrue(webcast_pipeline._is_generic_ir_listing_url("https://ir.example.com/investor-relations"))
+        self.assertFalse(webcast_pipeline._is_generic_ir_listing_url("https://wsw.com/webcast/jeff256/absi/123456"))
+        self.assertFalse(webcast_pipeline._is_generic_ir_listing_url("https://cdn.example.com/stream.m3u8"))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -7,33 +7,16 @@ import json
 import time
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
-try:
-    from zoneinfo import ZoneInfo
-except Exception:
-    ZoneInfo = None
-
+import gemini_client
 
 _LAST_OPT_SCAN_TS = 0.0
 _UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
 
 
 def _eastern_now(now_utc=None):
-    if now_utc is None:
-        now_utc = datetime.datetime.now(datetime.timezone.utc)
-    if ZoneInfo is not None:
-        try:
-            return now_utc.astimezone(ZoneInfo("America/New_York"))
-        except Exception:
-            pass
-    # 无 tzdata 环境（如 Windows）精确计算美东夏/冬令时：3月第2个周日 07:00 UTC -> 11月第1个周日 06:00 UTC
-    y = now_utc.year
-    mar1 = datetime.datetime(y, 3, 1, tzinfo=datetime.timezone.utc)
-    dst_start = datetime.datetime(y, 3, 1 + (6 - mar1.weekday()) % 7 + 7, 7, 0, tzinfo=datetime.timezone.utc)
-    nov1 = datetime.datetime(y, 11, 1, tzinfo=datetime.timezone.utc)
-    dst_end = datetime.datetime(y, 11, 1 + (6 - nov1.weekday()) % 7, 6, 0, tzinfo=datetime.timezone.utc)
-    offset = -4 if dst_start <= now_utc < dst_end else -5
-    return now_utc + datetime.timedelta(hours=offset)
+    return gemini_client.eastern_now(now_utc)
 
 
 def is_regular_market_hours(now_utc=None):
@@ -49,13 +32,16 @@ def _get_yahoo_session():
     opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj))
     opener.addheaders = [("User-Agent", _UA), ("Accept", "application/json,*/*")]
     try:
-        opener.open("https://fc.yahoo.com", timeout=8)
+        with opener.open("https://fc.yahoo.com", timeout=8) as _:
+            pass
     except Exception:
         pass
     try:
-        crumb = opener.open("https://query1.finance.yahoo.com/v1/test/getcrumb", timeout=8).read().decode("utf-8").strip()
+        with opener.open("https://query1.finance.yahoo.com/v1/test/getcrumb", timeout=8) as r:
+            crumb = r.read().decode("utf-8").strip()
         return opener, crumb
-    except Exception:
+    except Exception as e:
+        print(f"[WARN] Yahoo session crumb fetch failed: {e}")
         return None, None
 
 
@@ -79,7 +65,7 @@ def fetch_intraday_quote_and_atr14(sym):
     bars = []
     for t, h, l, c, v in zip(ts_list, highs, lows, closes, vols):
         if h is not None and l is not None and c is not None:
-            dt = datetime.datetime.fromtimestamp(t, tz=datetime.timezone.utc).strftime("%Y-%m-%d")
+            dt = _eastern_now(datetime.datetime.fromtimestamp(t, tz=datetime.timezone.utc)).strftime("%Y-%m-%d")
             bars.append({"t": dt, "h": float(h), "l": float(l), "c": float(c), "v": int(v or 0)})
 
     if len(bars) < 2:
@@ -123,7 +109,8 @@ def scan_intraday_big_options(sym, yahoo_sess):
     opener, crumb = yahoo_sess
     try:
         u1 = f"https://query1.finance.yahoo.com/v7/finance/options/{urllib.parse.quote(sym)}?crumb={urllib.parse.quote(crumb)}"
-        d1 = json.loads(opener.open(u1, timeout=6).read().decode("utf-8"))
+        with opener.open(u1, timeout=6) as r1:
+            d1 = json.loads(r1.read().decode("utf-8"))
         res = (d1.get("optionChain") or {}).get("result") or []
         if not res:
             return []
@@ -131,7 +118,8 @@ def scan_intraday_big_options(sym, yahoo_sess):
         first_opt = (res[0].get("options") or [None])[0]
         if not exps or not first_opt:
             return []
-    except Exception:
+    except Exception as e:
+        print(f"[WARN] Options chain root fetch failed for {sym}: {e}")
         return []
 
     hits = []
@@ -142,12 +130,14 @@ def scan_intraday_big_options(sym, yahoo_sess):
         else:
             try:
                 u2 = f"https://query1.finance.yahoo.com/v7/finance/options/{urllib.parse.quote(sym)}?date={ts}&crumb={urllib.parse.quote(crumb)}"
-                d2 = json.loads(opener.open(u2, timeout=6).read().decode("utf-8"))
+                with opener.open(u2, timeout=6) as r2:
+                    d2 = json.loads(r2.read().decode("utf-8"))
                 o_list = (((d2.get("optionChain") or {}).get("result") or [{}])[0]).get("options") or []
                 if not o_list:
                     continue
                 opt_obj = o_list[0]
-            except Exception:
+            except Exception as e:
+                print(f"[WARN] Options chain date fetch failed for {sym}/{exp_dt}: {e}")
                 continue
 
         for side, arr in (("C", opt_obj.get("calls") or []), ("P", opt_obj.get("puts") or [])):
@@ -202,17 +192,39 @@ def run_intraday_sentinel(
 
     recent_official_syms = set(s.upper() for s in (recent_official_syms or []))
     triggered = []
-
+    syms = []
+    seen_sym = set()
     for stock in portfolio:
         sym = str(stock.get("ticker") or "").upper().strip()
-        if not sym:
-            continue
+        if sym and sym not in seen_sym:
+            seen_sym.add(sym)
+            syms.append(sym)
+
+    def _inspect_symbol(sym):
+        q_res = None
+        opt_hits = []
+        try:
+            q_res = fetch_intraday_quote_and_atr14(sym)
+        except Exception as qe:
+            print(f"[WARN] Intraday quote fetch failed for {sym}: {qe}")
+        if do_opt_scan and yahoo_sess and yahoo_sess[1]:
+            opt_hits = scan_intraday_big_options(sym, yahoo_sess)
+        return sym, q_res, opt_hits
+
+    sym_results = {}
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        futs = [pool.submit(_inspect_symbol, s) for s in syms]
+        for fut in as_completed(futs):
+            try:
+                s, q_res, opt_hits = fut.result()
+                sym_results[s] = (q_res, opt_hits)
+            except Exception as ie:
+                print(f"[WARN] Intraday worker failed: {ie}")
+
+    for sym in syms:
+        q, hits = sym_results.get(sym, (None, []))
 
         # 1. 盘中无公告急涨/急跌哨兵
-        try:
-            q = fetch_intraday_quote_and_atr14(sym)
-        except Exception:
-            q = None
         if q and q["prevClose"] > 0:
             diff = q["price"] - q["prevClose"]
             chg_pct = diff / q["prevClose"] * 100.0
@@ -224,6 +236,7 @@ def run_intraday_sentinel(
                 if ev_id not in processed_ids:
                     dir_cn = "急涨" if chg_pct >= 0 else "急跌"
                     vol_mult = (q["vol"] / q["avgVol"]) if q["avgVol"] > 0 else 1.0
+                    atr_str = f"<b>{(abs(diff) / q['atr14']):.1f}× ATR14</b>" if q["atr14"] > 0 else "<b>N/A</b>"
                     bj_now = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=8)).strftime("%Y-%m-%d %H:%M")
                     p_title = f"⚡【盘中异动】{sym} 无公告{dir_cn} {abs(chg_pct):.1f}%（现价 ${q['price']:.2f}）"
                     p_html = (
@@ -231,7 +244,7 @@ def run_intraday_sentinel(
                         f"<p style='margin:0 0 6px;'><b>{html.escape(p_title)}</b></p>"
                         f"<p style='font-size:12.5px;color:#475569;margin:0 0 8px;'>🕒 发布时间：{bj_now} 北京时间 ｜ 📡 信源：Yahoo Finance 实时行情</p>"
                         f"<p>前收：<b>${q['prevClose']:.2f}</b> → 盘中：<b>${q['price']:.2f}</b>（{chg_pct:+.1f}%）<br>"
-                        f"波动幅度约 <b>{(abs(diff)/q['atr14']):.1f}× ATR14</b>，当前成交量 {q['vol']:,} 股（约 {vol_mult:.1f}× 日均）。</p>"
+                        f"波动幅度约 {atr_str}，当前成交量 {q['vol']:,} 股（约 {vol_mult:.1f}× 日均）。</p>"
                         f"<p style='background:#fef2f2;border-left:3px solid #dc2626;padding:8px 10px;'>"
                         f"💡 <b>交易提示：</b>当前未监测到今日官方公告，属盘中突发异动。请立即排查官网 IR、SEC 8-K、同靶点竞品快讯与期权盘面，警惕消息提前走漏，切忌盲目反向抄底或止损。</p>"
                         f"</div>"
@@ -249,7 +262,6 @@ def run_intraday_sentinel(
 
         # 2. 盘中期权大单爆量哨兵
         if do_opt_scan and yahoo_sess and yahoo_sess[1]:
-            hits = scan_intraday_big_options(sym, yahoo_sess)
             for h in hits[:1]:
                 ev_id = f"intraday_opt_{sym}_{et_date}_{h['exp']}_{h['side']}{h['strike']:g}"
                 if ev_id not in processed_ids:

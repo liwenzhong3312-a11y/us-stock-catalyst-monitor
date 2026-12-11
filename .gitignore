@@ -1,0 +1,15 @@
+# Python bytecode & caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Environment & credentials
+.env
+.env.*
+*token*.json
+firebase-tools.json
+
+# Temp & logs
+*.tmp
+*.log

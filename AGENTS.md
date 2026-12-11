@@ -1,6 +1,6 @@
 # 美股生物医药 24×7 云端情报与投研库自动翻译系统 (US Stock Catalyst Monitor)
 
-本项目是全天候运行在 **GitHub Actions 云端服务器** 与 **Google Sheets / Google Drive** 上的生物医药个股催化剂监控、行业全量速览及 PDF 原位排版中英对照翻译系统。
+本项目是全天候运行在 **GitHub Actions 云端服务器** 与 **Google Sheets / Google Drive / Firestore** 上的生物医药个股催化剂监控、行业全量速览、盘中异动哨兵、会议实录/Webcast 转译及 PDF 原位排版中英对照翻译系统。
 
 ---
 
@@ -9,57 +9,60 @@
 - **GitHub 远端仓库**：`https://github.com/liwenzhong3312-a11y/us-stock-catalyst-monitor.git` (`main` 分支)
 - **Google Sheet 主控表 ID (`SPREADSHEET_ID`)**：`1pIKfEy9UNPs32W5gBFJu3N5doqU-SKCvIBDjX-TMwGQ`
   - `Portfolio` 标签页：管理持仓标的（A列股票代码、B列公司全称、C列交易所、D列专属匹配词[代码+公司名+核心管线药名]、E列持仓均价、F列仓位备注、G列启用状态、H列公司官网 IR 邮件订阅链接）。
-  - `Config` 标签页：保存 `PUSHPLUS_TOKEN`、`GEMINI_API_KEY`（当前已配置 5 个独立密钥，以英文逗号分隔）、`IMPACT_THRESHOLD`、`GMAIL_APP_PASSWORD`、`GITHUB_PAT`。
-  - `Logs` 标签页：永久归档所有已推送的个股催化剂与行业速览记录（用于防重复推送去重）。
-  - `Vault` 标签页：永久归档所有已翻译的 Google Drive 投研文献（记录源文件 File ID、双语对照 PDF 链接、以及提取出的内部官方口径/外部投行预期共识要点）。
+  - `Config` 标签页：保存 `PUSHPLUS_TOKEN`、`GEMINI_API_KEY`（当前已配置 5 个独立密钥，以英文逗号分隔）、`IMPACT_THRESHOLD`、`GMAIL_APP_PASSWORD`、`GITHUB_PAT` 等。
+  - `Logs` 标签页：永久归档所有已推送的个股催化剂、盘中哨兵、竞品雷达与行业速览记录（读取 `Logs!A2:I` 无行数截断）。
+  - `Vault` 标签页：永久归档所有已翻译的 Google Drive 投研文献（读取 `Vault!A2:I` 无行数截断）。
 - **Google Drive 投研资料库根目录 ID (`VAULT_ROOT_FOLDER_ID`)**：`182XirR1PicM8j0m1cvVAAWDNl0U_2HAg`（文件夹名称：`生物医药资料库 (Biotech Research Vault)`）
 
 ---
 
 ## 2. 核心架构与最新运行准则（严禁使用过时说法）
 
-### (1) 谷歌云盘 (Google Drive) 投研库双向同步与 2 子目录结构 (`vault_sync.py`)
-- **云盘新建标的自动同步至 Sheet**：当用户在云盘根目录下新建任何股票代码文件夹（如 `PBLS`、`MSLE`）时，云端工作流会自动：
-  1. 在该股票文件夹下仅创建/识别 **2 个子文件夹**（**绝不创建第 3 个文件夹**）：
-     - `01_公司内部官方口径 (Deck_Transcript_SEC)`（兼容自建的 `公司内部官方口径`）
-     - `02_外部投行与独立研报 (SellSide_Consensus)`（兼容自建的 `外部投行与独立研报`）
-  2. 调用 `_auto_enrich_new_stock_metadata`（结合 SEC 官方代码库、Yahoo 实时新闻流、云盘内文件名及 Gemini），自动补齐该股票的**公司英文全称、交易所、核心管线药物代号及官网 IR 链接**，并自动追加写入 Google Sheet 的 `Portfolio` 表中。
+### (1) 谷歌云盘 (Google Drive) 投研库双向同步、2 子目录结构与学习库 (`vault_sync.py`)
+- **个股标的目录仅设 2 个子文件夹**：
+  - `01_公司内部官方口径 (Deck_Transcript_SEC)`（兼容自建的 `公司内部官方口径`）
+  - `02_外部投行与独立研报 (SellSide_Consensus)`（兼容自建的 `外部投行与独立研报`）
+  - 当云盘根目录下新建任何股票代码文件夹（如 `PBLS`、`MSLE`）时，`vault_sync.py` 自动创建上述 2 个子目录（**绝不创建第 3 个文件夹**），并自动联网补齐公司全称、交易所、核心管线词及 IR 链接写入 `Portfolio` 表。
+- **根目录隔离学习库 `01_行业学习与方法论资料库 (Study_Library)`**：
+  - 专用于长篇行业书籍与方法论资料翻译，支持跨轮次 Drive JSON Checkpoint 断点续传（含源修改时间与块数校验，且仅在上传与记表成功后清理），**绝不写入研究台**。
 - **PDF / Word / PPT 原位双语对照翻译**：
-  - 支持直接放在股票主文件夹下或上述 2 个子文件夹下的 `.pdf`、`.docx/.doc`、`.pptx/.ppt` 文件。
-  - 利用 PyMuPDF (`fitz`) 生成 **2× 宽度左英右中同屏对照 PDF**（完整保留原版矢量图表、临床曲线、彩色表格与配色），生成的 **`原文件名 [译].pdf` 直接原位保存在源文件所在的同一个文件夹内**。
-  - 待处理文件按文件体积从小到大排序优先处理（小文件优先秒翻，不被 70 页长篇行业大书阻塞），动态字符批处理（每批 `<= 110` 文本块或 `10,000` 字符）。
+  - 利用 PyMuPDF 生成 **2× 宽度左英右中同屏对照 PDF**（完整保留原版矢量图表与配色），生成的 **`原文件名[译].pdf` 直接原位保存在源文件所在的同一个文件夹内**。
+  - 待处理文件按体积从小到大优先处理，动态分批（每批 `<= 110` 文本块或 `10,000` 字符），含 `MAX_TOKENS`/漏块自动二分补译与资源句柄 `close()` 保护。
 
-### (2) 个股催化剂与生科行业媒体双通道监控 (`monitor.py`)
+### (2) 个股催化剂、盘中哨兵、竞品雷达与行业媒体监控 (`monitor.py`, `intraday_sentinel.py`)
 - **个股催化剂主动检索 + 邮箱联动**：
-  1. **SEC EDGAR 官方监管库 (`fetch_sec_edgar_events`)**：每 60 秒按 `Ticker -> CIK` 直连美国证监会抓 `8-K`、`10-K`、`10-Q`、`Form 4` 等申报文件（仅靠 `Ticker` 即可 100% 精准锁定）。
-  2. **Yahoo Finance 个股聚合新闻流 (`fetch_yahoo_direct_news`)**：每 60 秒抓取各大公关通讯社（GlobeNewswire / BusinessWire / PR Newswire）一手官方新闻稿（微信标题显示为 `【官方】`）及外媒个股分析（微信标题显示为 `【第三方】`），并通过 `is_strict_match_for_stock`（匹配代码、公司名、专属管线药名）做防噪二次校验。
-  3. **三档推送解读分流（废除固定八股模板）**：
-     - **Tier ① 第三方媒体报道 / 评论**：直接跳过二次解读（0 废话、立省 10–20 秒），只推精准中文标题与完整精译正文；
-     - **Tier ② 官方常规公告**：输出 `💡 要点速判`（≤120 字对口点穴，对照研究台既有排期看有无推迟）；
-     - **Tier ③ 官方核心临床读出 / 监管决定**：拉取 `ClinicalTrials.gov` + 研究台预设 `Beat/Meet/Miss` 标尺与共享基准库，输出 `📊 标尺对照与排雷`（≤180 字，无量化标尺时不输出废话）。
-- **生科行业媒体监控（云端直连官方 RSS + Gmail 邮箱订阅双轨制）**：
-  - **云端代码已直接接管（免邮箱订阅）的 5 大官方源 (`fetch_biocentury_rss_events`)**：
-    1. `BioCentury` (`biocentury.com/rss/BioCentury.xml`)
-    2. `Clinical Trials Arena` (`clinicaltrialsarena.com/feed/`)
-    3. `FDA Newsroom` (`fda.gov/.../press-releases/rss.xml`)
-    4. `BioPharma Dive` (`biopharmadive.com/feeds/news/`)
-    5. `MedCity News` (`medcitynews.com/feed/`)
-  - **通过 Gmail (`neo664939@gmail.com`) 订阅接收的防爬/付费墙核心媒体**：
-    - `STAT News` (`STAT+ Today` / `Pharmalittle`)、`Endpoints News`、`Fierce Biotech`、`Fierce Pharma`、`GEN`、`BioSpace`、`Nature Briefing`、`BioWorld` 等。
-  - **行业媒体提炼铁律（`gemini_industry_digest`，严禁限制为 3 条）**：
-    - 邮件正文读取上限为 `28,000` 字符（超链接提取 35 条），**取消“只挑 3 条或 2~5 条”的人为数量限制，实行【应留尽留、全量提取】**！
-    - 凡涉及 **① 个股与药企临床/商业化动态、② M&A 并购潜力/BD交易/融资、③ 宏观医药政策/FDA监管/医保药价博弈、④ 前沿靶点与顶刊转化突破** 四大维度的内容，**哪怕一封邮件有 8～16 条也必须 100% 全部保留并逐条翻译总结推送**，仅剔除纯求职招聘广告和纯会议买票促销。
+  1. **SEC EDGAR 官方监管库 (`fetch_sec_edgar_events`)**：按 `Ticker -> CIK` 直连美国证监会抓 `8-K`、`10-K`、`10-Q`、`S-3/424B5`、`Form 4` 等申报文件。
+  2. **Yahoo Finance 个股聚合新闻流 (`fetch_yahoo_direct_news`)**：抓取各大公关通讯社一手官方新闻稿（`【官方】`）及外媒个股分析（`【第三方】`），结合 `is_strict_match_for_stock` 做防噪校验。
+  3. **三档推送解读分流**：
+     - **Tier ① 第三方媒体报道 / 评论**：跳过二次解读，极速推送中文标题与精译正文；
+     - **Tier ② 官方常规公告**：输出 `💡 要点速判`（≤120 字）；
+     - **Tier ③ 官方核心临床读出 / 监管决定**：拉取 `ClinicalTrials.gov` + 研究台预设 `Beat/Meet/Miss` 标尺与共享基准库，输出 `📊 标尺对照与排雷`（≤180 字）。
+- **盘中突发技术异动 & 期权大单哨兵 (`intraday_sentinel.py`)**：
+  - 仅在美东常规交易时段（`09:40–15:55 ET`）运行，并发巡检无官方公告背景的盘中急涨/急跌（`>=8%` 或 `>=2.5× ATR14` 且 `>=5%`）与单合约大额期权异动（`vol >= 800` 且估算权利金 `>= $80k`）。
+- **同靶点动态竞品雷达 (`macro/catalyst_radars`)**：
+  - 监控未上市/非美股竞品官网 Newsroom、Google News RSS 及行业媒体，命中后交叉比对生成 `RADAR` 微信告警并回写研究台 `compLog` / `alerts` / `catalyst_radars`。
+- **生科行业媒体监控（直连官方 RSS + Gmail 邮箱订阅双轨制）**：
+  - **云端代码直接接管官方 RSS (`fetch_biocentury_rss_events`)**：`BioCentury`、`BioPharma Dive`、`MedCity News`。
+  - **通过 Gmail (`neo664939@gmail.com`) IMAP 订阅接收**：`STAT News`、`Endpoints News`、`Fierce Biotech`、`Fierce Pharma`、`GEN`、`BioSpace`、`Nature Briefing`、`BioWorld` 等。
+  - **行业媒体提炼铁律（`gemini_industry_digest`）**：实行**应留尽留、全量提取（无 3 条或 5 条上限）**，完整保留所有个股与药企动态、M&A/BD/融资、宏观医药政策/FDA监管、前沿靶点突破，仅剔除纯招聘与会议买票促销。
 
-### (3) Gemini API 密钥轮询池与美东夏/冬令时自适应智能变频监控
-- **35 个独立配额桶**：`Config!B3` 中的 5 个 API 密钥 × 7 个 Gemini 模型（`gemini-3.5-flash`、`gemini-3.6-flash`、`gemini-3.5-flash-lite`、`gemini-flash-lite-latest`、`gemini-flash-latest`、`gemini-3-flash-preview`、`gemini-pro-latest`）自动轮询与 `HTTP 429` 无缝降级切换。
-- **GitHub Actions 智能分时变频架构 (`.github/workflows/monitor.yml` + `get_us_market_schedule_state`)**：
-  - 自动基于美国纽约时间（`America/New_York`，自动切换 3 月夏令时 `EDT UTC-4` 与 11 月冬令时 `EST UTC-5`）分档运行：
-    1. **🔥 大盘前黄金窗口（美东工作日 `03:30 AM – 09:45 AM ET`）与盘后黄金窗口（美东工作日 `15:55 PM – 19:00 PM ET`）**：开启 **60 秒级高频常驻轮询 + 14 分钟自动无缝接力（`workflow_dispatch`）**，秒级捕捉欧洲早盘/医学大会、美股盘前临床数据/8-K、盘后财报 10-Q/10-K、定增融资与 Form 4。
-    2. **⚡ 盘中与夜间/周末非高峰时段**：由 `*/15 * * * *` Cron 定时唤醒，仅执行 **1 次快速全量扫描 + 云盘待译 PDF 翻译**，处理完毕后 **10 秒内直接干净退出**（不挂机空转、不死循环刷已关门的 SEC），兼顾 0 遗漏与极高效率。
-- **代码修改同步规范**：每次修改 `monitor.py`、`vault_sync.py`、`desk_bridge.py` 或 `.github/workflows/monitor.yml` 后，必须执行 `git commit` 与 `git push origin main`，确保 GitHub 云端服务器立即运行最新代码。
+### (3) 统一线程安全 Gemini 密钥池 (`gemini_client.py`) 与分时变频调度
+- **统一线程池与模型梯队 (`gemini_client.py`)**：
+  - 集中管理 `FAST_MODELS`、`DEEP_MODELS`、`ANALYST_MODELS`（`gemini-3-flash-preview`、`gemini-3.5-flash-lite`、`gemini-3.1-flash-lite`、`gemini-flash-lite-latest`、`gemini-3.5-flash`、`gemini-4-hydrogen`）与 `Config!B3` 多密钥轮询；
+  - 线程安全锁保护轮询指针与冷却表，永久拉黑 404 下线模型、快速跳过 400 不兼容模型、按 `deadline` 动态裁剪单次直连超时。
+- **GitHub Actions 分时变频架构 (`.github/workflows/monitor.yml` + `get_us_market_schedule_state`)**：
+  - 自动按美东纽约时间（`America/New_York`）分档：盘前黄金窗口（`03:30–10:00 ET`）与盘后黄金窗口（`15:55–19:30 ET`）**45 秒**极速轮询；盘中（`10:00–15:55 ET`）**60 秒**轮询；夜间/周末 **150 秒**低频巡检；每 14 分钟自动 `workflow_dispatch` 接力（仅在确认派发或已有新鲜排队后写入 `/tmp/relay_handled`）。
+- **独立外部看门狗 (`gas_watchdog_scheduler.gs`)**：
+  - 部署于 Google Apps Script：每 15 分钟巡检 `monitor.yml`（清理 >25m 僵尸排队、失联/连续失败发红警）、每日 `05:20 BJ` 触发 `daily_sync.yml`、每日 `07:50 BJ` 核查行情新鲜度（内置 NYSE 休市日防误报）、每日 `08:30 BJ` 发送早安体检简报。
+- **代码修改同步规范**：每次修改代码后，必须运行 `py_compile` 与离线单元测试并通过 `git commit` 与 `git push origin main` 同步至 GitHub 云端。
 
-### (4) 与《生科标的研究台》的云端桥接 (`desk_bridge.py` -> Firestore `biotech-desk-neo664`)
-- 通过 `FIREBASE_OAUTH_JSON` Secret 在独立异常隔离块与短超时（4–8s）保护下，严格执行「**先推微信、后走桥接**」：
-  1. 微信深度解读前拉取研究台预设 `Beat/Meet/Miss` 标尺与共享基准库作为对比上下文；
-  2. 微信推送与 Sheet 归档完成后，增量写入研究台 `alerts` / `events` / `media`，重大变动及云盘新译文献一律生成 `proposals` 待审核提案（不覆盖本人字段），并支持 `WVE` 等竞品向 `ARWR` 自动联动告警。
-  3. **Webcast 语音全自动转译闭环 (`webcast_pipeline.py`)**：支持在研究台前端点击「🎙️ Webcast 转译」提交回放链接（`status="queued_webcast"`），或直接将 `.mp3/.m4a/.mp4/.wav` 拖入 Google Drive 标的目录；云端自动完成访客登记嗅探抓流 → `ffmpeg` 15 分钟切片 → Gemini 听音生成完整英文逐字稿 → 生成英文原稿 PDF 与左英右中双栏 `[译].pdf` → 微信推送并转为研究台待审核提案。
+### (4) 与《生科标的研究台》的云端桥接 (`desk_bridge.py`, `import_worker.py`, `stockanalysis_transcripts.py`, `webcast_pipeline.py`)
+- **先推微信、后异步桥接**：
+  1. 微信深度解读前按单标的读取预设 `Beat/Meet/Miss` 标尺与共享基准库（不阻塞首推）；
+  2. 微信推送与 Sheet 归档完成后，通过后台异步队列写入研究台 `alerts` / `events` / `media`，**所有对 `tickers/{tk}` 的写入一律携带 `updateMask.fieldPaths` 并配合重读合并/乐观锁**，绝不覆盖用户手动编辑字段；
+  3. 官方重大读出自动触发催化剂收口（`_auto_close_catalyst_on_official_readout`），重大变动与云盘新译文献通过 **3-Pass 买方流水线 (`extract_desk_proposal_items`)** 生成 `proposals` 待审核提案。
+- **会议文字实录与 Webcast 转译双通道**：
+  - **主源 (`stockanalysis_transcripts.py`)**：直连 StockAnalysis SvelteKit 接口秒级拉取财报会与投行大会官方英文逐字稿，生成英文原稿 PDF + 左英右中 `[译].pdf` 并提炼提案；
+  - **音频嗅探转译 (`webcast_pipeline.py`)**：处理网页端提交的 `queued_webcast`（含 25 分钟 `transcribing` 僵尸回收、URL SSRF 校验）或云盘音频文件，经 `ffmpeg` **10 分钟（600s）** 切片 + Gemini 听音生成完整英文逐字稿与双语 PDF。
+- **网页端文本导入队列 (`import_worker.py`)**：
+  - 在后台线程消费 Firestore `proposals` 中 `status="queued_import"` 的粘贴文本解析任务，采用乐观锁抢占与僵尸 `parsing` 回收，完成后转为 `pending` 待审核。

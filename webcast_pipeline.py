@@ -17,13 +17,17 @@ Webcast 语音全自动抓取、无损切片、Gemini 原生听音转写与双�
 
 import base64
 import datetime
+from email.utils import parsedate_to_datetime
 import glob
 import hashlib
 import html
+import io
+import ipaddress
 import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import tempfile
 import time
@@ -31,14 +35,17 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-import fitz  # PyMuPDF
-
 import desk_bridge
+import gemini_client
 import vault_sync
 
 AUDIO_EXTS = (".mp3", ".m4a", ".wav", ".aac", ".ogg", ".flac", ".mp4", ".webm", ".mkv")
 CAPTCHA_PAT = re.compile(r"(recaptcha|hcaptcha|cf-turnstile|challenges\.cloudflare\.com|verify you are human)", re.I)
 STREAM_EXT_PAT = re.compile(r"(\.m3u8|\.mp3|\.m4a|\.aac|\.mp4|\.mpd)(\?|$)", re.I)
+PURE_PLAYER_HOST_PAT = re.compile(
+    r"(summitcast\.com|wsw\.com|webcasts\.com|openexc\.com|openexchange|viavid\.com|choruscall|mediasite|on24\.com|lifescievents|gowebcasting|edge\.media-server\.com|quartr|veracast\.com|vcall\.com|webcast-eqs\.com|luminatenetwork\.com)",
+    re.I,
+)
 WEBCAST_HOST_PAT = re.compile(
     r"(summitcast\.com|wsw\.com|webcasts\.com|openexc\.com|openexchange|q4inc\.com|viavid\.com|notified\.com|choruscall|mediasite|on24\.com|lifescievents|gowebcasting|edge\.media-server\.com|quartr|veracast\.com|vcall\.com|webcast-eqs\.com|luminatenetwork\.com)",
     re.I,
@@ -53,18 +60,47 @@ class CaptchaBlockedError(RuntimeError):
     pass
 
 
+def _validate_external_http_url(url):
+    """仅允许公网 http/https URL，阻断 file:// / concat: / 前导 '-' 参数注入与私网/元数据 SSRF。"""
+    u = str(url or "").strip()
+    if not u or u.startswith("-"):
+        raise ValueError("非法空链接或参数前缀链接")
+    parsed = urllib.parse.urlparse(u)
+    if parsed.scheme.lower() not in ("http", "https"):
+        raise ValueError(f"不支持的 URL 协议: {parsed.scheme or 'none'}")
+    host = (parsed.hostname or "").strip().lower()
+    if not host or host in ("localhost", "localhost.localdomain") or host.endswith(".local"):
+        raise ValueError(f"禁止访问本地或内网主机: {host}")
+    try:
+        ip_obj = ipaddress.ip_address(host)
+        if ip_obj.is_private or ip_obj.is_loopback or ip_obj.is_link_local or ip_obj.is_reserved or ip_obj.is_multicast:
+            raise ValueError(f"禁止访问非公网 IP: {host}")
+    except ValueError as ve:
+        if "禁止访问" in str(ve):
+            raise
+    return u
+
+
 def _is_generic_ir_listing_url(url):
     """判断是否为公司官网通用的 Events/IR 列表首页（非具体单场会议播放或详情页）。"""
     u = str(url or "").strip()
     if not u:
         return True
-    if WEBCAST_HOST_PAT.search(u) or STREAM_EXT_PAT.search(u):
+    if STREAM_EXT_PAT.search(u):
         return False
     p = urllib.parse.urlparse(u)
     path = (p.path or "/").rstrip("/").lower()
     if not path:
         return True
-    if re.search(r"/(events?|events-and-presentations|events-publications(?:/events)?|news-events(?:/events(?:-presentations)?)?|news-and-events(?:/events(?:-and-presentations)?)?|presentations?|webcasts?|investors?)(?:/default\.aspx|/index\.html?)?$", path):
+    if re.search(
+        r"/(events?|events-and-presentations|events-publications(?:/events)?|news-events(?:/events(?:-presentations)?)?|news-and-events(?:/events(?:-and-presentations)?)?|news-releases|presentations?|webcasts?|investors?|investor-relations|ir)(?:/(?:upcoming|past|overview|all|home|default\.aspx|index\.(?:html?|php)))?$",
+        path,
+    ):
+        return True
+    if PURE_PLAYER_HOST_PAT.search(u):
+        return False
+    # q4inc.com / notified.com 托管整个 IR 列表页时（路径无具体事件 slug/id），仍判为列表页
+    if re.search(r"/(events/\d{4}|overview|upcoming|past)/?$", path):
         return True
     return False
 
@@ -152,6 +188,7 @@ def _slice_audio_to_m4a_chunks(src_media_path, out_dir, segment_seconds=600):
 
 def _download_stream_fast(stream_url, headers, out_dir, stem="stream_audio"):
     """优先使用 yt-dlp 并发只拉纯音频流，失败时再用 ffmpeg -map 0:a:0 兜底。"""
+    stream_url = _validate_external_http_url(stream_url)
     ff = _ffmpeg_bin()
     try:
         import yt_dlp
@@ -165,6 +202,8 @@ def _download_stream_fast(stream_url, headers, out_dir, stem="stream_audio"):
             "no_warnings": True,
             "noplaylist": True,
             "socket_timeout": 20,
+            "max_filesize": 260 * 1024 * 1024,
+            "match_filter": yt_dlp.utils.match_filter_func("!is_live"),
             "http_headers": headers or {},
         }
         with yt_dlp.YoutubeDL(opts) as ydl:
@@ -185,16 +224,24 @@ def _download_stream_fast(stream_url, headers, out_dir, stem="stream_audio"):
 
 
 def _download_stream_with_ffmpeg(stream_url, headers, out_path):
+    stream_url = _validate_external_http_url(stream_url)
     ff = _ffmpeg_bin()
     hdr_lines = []
     for k in ("Referer", "Origin", "Cookie", "User-Agent"):
         v = headers.get(k) or headers.get(k.lower())
         if v:
-            hdr_lines.append(f"{k}: {v}")
+            clean_v = re.sub(r"[\r\n]+", " ", str(v)).strip()
+            if clean_v:
+                hdr_lines.append(f"{k}: {clean_v}")
     cmd = [ff, "-y", "-rw_timeout", "15000000"]
     if hdr_lines:
         cmd += ["-headers", "\r\n".join(hdr_lines) + "\r\n"]
-    cmd += ["-i", stream_url, "-vn", "-map", "0:a:0?", "-ac", "1", "-ar", "16000", "-c:a", "aac", "-b:a", "48k", out_path]
+    cmd += [
+        "-i", stream_url,
+        "-t", "7200", "-fs", "260M",
+        "-vn", "-map", "0:a:0?", "-ac", "1", "-ar", "16000", "-c:a", "aac", "-b:a", "48k",
+        out_path,
+    ]
     res = subprocess.run(cmd, capture_output=True, text=True, timeout=240)
     return res.returncode == 0 and os.path.exists(out_path) and os.path.getsize(out_path) > 10000
 
@@ -335,8 +382,9 @@ def _try_summitcast_direct(webcast_url, out_dir, config=None):
 
 def _try_ytdlp(url, out_dir):
     try:
+        url = _validate_external_http_url(url)
         import yt_dlp
-    except ImportError:
+    except Exception:
         return None, ""
     out_tmpl = os.path.join(out_dir, "ytdlp_audio.%(ext)s")
     opts = {
@@ -346,6 +394,8 @@ def _try_ytdlp(url, out_dir):
         "no_warnings": True,
         "noplaylist": True,
         "socket_timeout": 20,
+        "max_filesize": 260 * 1024 * 1024,
+        "match_filter": yt_dlp.utils.match_filter_func("!is_live"),
     }
     try:
         with yt_dlp.YoutubeDL(opts) as ydl:
@@ -360,32 +410,67 @@ def _try_ytdlp(url, out_dir):
 
 
 def _fetch_summitcast_verification_code(config, max_wait_sec=18):
-    """若 SummitCast 开启了邮箱验证码，从用户 Gmail 读取最近 3 分钟验证码。"""
-    app_pw = (config or {}).get("GMAIL_APP_PASSWORD", "").strip()
+    """若 SummitCast 开启了邮箱验证码，从用户 Gmail 读取最近 5 分钟验证码。"""
+    app_pw = ((config or {}).get("GMAIL_APP_PASSWORD") or os.environ.get("GMAIL_APP_PASSWORD") or "").strip()
+    gmail_user = ((config or {}).get("GMAIL_ADDRESS") or os.environ.get("GMAIL_ADDRESS") or "neo664939@gmail.com").strip()
     if not app_pw:
         return ""
     import email as _email
     import imaplib as _imaplib
     deadline = time.time() + max_wait_sec
     while time.time() < deadline:
+        mail = None
         try:
-            mail = _imaplib.IMAP4_SSL("imap.gmail.com", 993)
-            mail.login("neo664939@gmail.com", app_pw)
+            mail = _imaplib.IMAP4_SSL("imap.gmail.com", 993, timeout=12)
+            mail.login(gmail_user, app_pw)
             mail.select("INBOX", readonly=True)
             _, data = mail.search(None, '(OR SUBJECT "verification" SUBJECT "SummitCast")')
             nums = (data[0].split() if data and data[0] else [])[-5:]
+            now_utc = datetime.datetime.now(datetime.timezone.utc)
             for n in reversed(nums):
-                _, mdata = mail.fetch(n, "(RFC822)")
+                _, mdata = mail.fetch(n, "(BODY.PEEK[])")
+                if not mdata or not mdata[0] or not isinstance(mdata[0][1], bytes):
+                    continue
                 msg = _email.message_from_bytes(mdata[0][1])
-                raw = mdata[0][1].decode("utf-8", errors="ignore")
-                if "summitcast" in raw.lower() or "verification code" in raw.lower():
-                    m = re.search(r"\b([A-Z0-9]{4,8})\b", re.sub(r"<[^>]+>", " ", raw))
+                date_hdr = (msg.get("Date") or "").strip()
+                if date_hdr:
+                    try:
+                        mdt = parsedate_to_datetime(date_hdr)
+                        if mdt.tzinfo is None:
+                            mdt = mdt.replace(tzinfo=datetime.timezone.utc)
+                        if (now_utc - mdt).total_seconds() > 300:
+                            continue
+                    except Exception:
+                        pass
+                body_parts = []
+                if msg.is_multipart():
+                    for part in msg.walk():
+                        ctype = part.get_content_type()
+                        if ctype in ("text/plain", "text/html") and "attachment" not in str(part.get("Content-Disposition", "")):
+                            payload = part.get_payload(decode=True)
+                            if payload:
+                                body_parts.append(payload.decode(part.get_content_charset() or "utf-8", errors="replace"))
+                else:
+                    payload = msg.get_payload(decode=True)
+                    if payload:
+                        body_parts.append(payload.decode(msg.get_content_charset() or "utf-8", errors="replace"))
+                plain_body = re.sub(r"<[^>]+>", " ", "\n".join(body_parts))
+                if "summitcast" in plain_body.lower() or "verification" in plain_body.lower():
+                    m = re.search(
+                        r"(?:verification\s+code|passcode|code|pin)\s*(?:is|:)?\s*([A-Z0-9]{4,8})\b",
+                        plain_body,
+                        re.I,
+                    )
                     if m:
-                        mail.logout()
                         return m.group(1)
-            mail.logout()
-        except Exception:
-            pass
+        except Exception as e:
+            print(f"[WARN] Verification code fetch error: {e}")
+        finally:
+            if mail is not None:
+                try:
+                    mail.logout()
+                except Exception:
+                    pass
         time.sleep(3)
     return ""
 
@@ -452,112 +537,116 @@ def _capture_with_playwright(webcast_url, out_dir, config=None):
     captured = []
     page_title = ""
 
+    webcast_url = _validate_external_http_url(webcast_url)
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
-        ctx = browser.new_context(
-            user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-        )
-        page = ctx.new_page()
-
-        def on_req(req):
-            u = req.url
-            if STREAM_EXT_PAT.search(u):
-                captured.append((2, u, dict(req.headers)))
-
-        def on_resp(resp):
-            ct = (resp.headers.get("content-type") or "").lower()
-            if any(k in ct for k in ("mpegurl", "audio/", "video/mp4", "octet-stream")) and STREAM_EXT_PAT.search(resp.url):
-                captured.append((2, resp.url, dict(resp.request.headers)))
-            elif "application/json" in ct and any(k in resp.url.lower() for k in ("video", "stream", "session", "media")):
-                try:
-                    txt = resp.text()
-                    data_obj = json.loads(txt)
-                    d = data_obj.get("data") if isinstance(data_obj, dict) else None
-                    if isinstance(d, dict):
-                        if d.get("clipped_hls_manifest_url"):
-                            captured.append((0, d["clipped_hls_manifest_url"], {"Referer": page.url}))
-                        if d.get("hls_manifest_url"):
-                            captured.append((1, d["hls_manifest_url"], {"Referer": page.url}))
-                    for m in re.finditer(r'https?://[^\s"\'<>]+(?:\.m3u8|\.mp3|\.m4a|\.mp4)[^\s"\'<>]*', txt, re.I):
-                        captured.append((2, m.group(0), {"Referer": page.url}))
-                except Exception:
-                    pass
-
-        page.on("request", on_req)
-        page.on("response", on_resp)
-
         try:
-            page.goto(webcast_url, wait_until="networkidle", timeout=40000)
-        except Exception:
-            page.goto(webcast_url, wait_until="domcontentloaded", timeout=30000)
-        try:
-            page.wait_for_selector("input, video, audio, button", timeout=10000)
-        except Exception:
-            pass
-        page.wait_for_timeout(1500)
+            ctx = browser.new_context(
+                user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+            )
+            page = ctx.new_page()
 
-        html_content = page.content()
-        if CAPTCHA_PAT.search(html_content):
-            browser.close()
-            raise CaptchaBlockedError("目标 Webcast 页面带有真人验证码（CAPTCHA / Cloudflare Turnstile），无法自动抓取。")
-
-        page_title = (page.title() or "").strip()
-
-        # 若为登记表单页（如 SummitCast / wsw.com / Notified / Q4），自动填写访客信息并提交
-        for _step in range(3):
-            if captured:
-                break
-            vc_loc = page.locator("input[name='verification_code']:visible")
-            if vc_loc.count() > 0 and not (vc_loc.first.input_value() or "").strip():
-                code = _fetch_summitcast_verification_code(config)
-                if code:
-                    vc_loc.first.fill(code)
-
-            filled = _fill_spa_form_native(page)
-            if filled:
-                try:
-                    sub = page.locator("button[type=submit]:visible, input[type=submit]:visible, button:has-text('Submit'):visible, button:has-text('Register'):visible, button:has-text('Join'):visible")
-                    if sub.count() > 0:
-                        sub.first.click(timeout=5000)
-                except Exception:
-                    pass
-                page.wait_for_timeout(4500)
-                if CAPTCHA_PAT.search(page.content()):
-                    browser.close()
-                    raise CaptchaBlockedError("目标 Webcast 提交登记后触发真人验证码，无法自动抓取。")
-
-            # 尝试点击播放器 Play 按钮触发流加载
-            page.evaluate("""() => {
-                const btns = [...document.querySelectorAll('button, a, [role=button]')];
-                for (const b of btns) {
-                    const t = (b.innerText || b.getAttribute('aria-label') || b.title || '').toLowerCase();
-                    if (/play|listen|launch|watch|start/.test(t)) { try { b.click(); } catch(e){} }
-                }
-                const media = document.querySelector('audio, video');
-                if (media) { try { media.play(); } catch(e){} }
-            }""")
-            page.wait_for_timeout(4500)
-
-        # 检查页面内 <audio>/<video> src 或内联脚本中的 .m3u8/.mp3 URL
-        if not captured:
-            dom_urls = page.evaluate("""() => {
-                const out = [];
-                document.querySelectorAll('audio, video, source').forEach(el => {
-                    if (el.src) out.push(el.src);
-                });
-                return out;
-            }""")
-            for u in dom_urls:
+            def on_req(req):
+                u = req.url
                 if STREAM_EXT_PAT.search(u):
-                    captured.append((2, u, {"Referer": page.url}))
-            for m in re.finditer(r'https?://[^\s"\'<>]+(?:\.m3u8|\.mp3|\.m4a|\.mp4)[^\s"\'<>]*', page.content(), re.I):
-                captured.append((2, m.group(0), {"Referer": page.url}))
+                    captured.append((2, u, dict(req.headers)))
 
-        cookies = ctx.cookies()
-        cookie_hdr = "; ".join(f"{c['name']}={c['value']}" for c in cookies)
-        if not page_title:
+            def on_resp(resp):
+                ct = (resp.headers.get("content-type") or "").lower()
+                if any(k in ct for k in ("mpegurl", "audio/", "video/mp4", "octet-stream")) and STREAM_EXT_PAT.search(resp.url):
+                    captured.append((2, resp.url, dict(resp.request.headers)))
+                elif "application/json" in ct and any(k in resp.url.lower() for k in ("video", "stream", "session", "media")):
+                    try:
+                        txt = resp.text()
+                        data_obj = json.loads(txt)
+                        d = data_obj.get("data") if isinstance(data_obj, dict) else None
+                        if isinstance(d, dict):
+                            if d.get("clipped_hls_manifest_url"):
+                                captured.append((0, d["clipped_hls_manifest_url"], {"Referer": page.url}))
+                            if d.get("hls_manifest_url"):
+                                captured.append((1, d["hls_manifest_url"], {"Referer": page.url}))
+                        for m in re.finditer(r'https?://[^\s"\'<>]+(?:\.m3u8|\.mp3|\.m4a|\.mp4)[^\s"\'<>]*', txt, re.I):
+                            captured.append((2, m.group(0), {"Referer": page.url}))
+                    except Exception:
+                        pass
+
+            page.on("request", on_req)
+            page.on("response", on_resp)
+
+            try:
+                page.goto(webcast_url, wait_until="networkidle", timeout=40000)
+            except Exception:
+                page.goto(webcast_url, wait_until="domcontentloaded", timeout=30000)
+            try:
+                page.wait_for_selector("input, video, audio, button", timeout=10000)
+            except Exception:
+                pass
+            page.wait_for_timeout(1500)
+
+            html_content = page.content()
+            if CAPTCHA_PAT.search(html_content):
+                raise CaptchaBlockedError("目标 Webcast 页面带有真人验证码（CAPTCHA / Cloudflare Turnstile），无法自动抓取。")
+
             page_title = (page.title() or "").strip()
-        browser.close()
+
+            # 若为登记表单页（如 SummitCast / wsw.com / Notified / Q4），自动填写访客信息并提交
+            for _step in range(3):
+                if captured:
+                    break
+                vc_loc = page.locator("input[name='verification_code']:visible")
+                if vc_loc.count() > 0 and not (vc_loc.first.input_value() or "").strip():
+                    code = _fetch_summitcast_verification_code(config)
+                    if code:
+                        vc_loc.first.fill(code)
+
+                filled = _fill_spa_form_native(page)
+                if filled:
+                    try:
+                        sub = page.locator("button[type=submit]:visible, input[type=submit]:visible, button:has-text('Submit'):visible, button:has-text('Register'):visible, button:has-text('Join'):visible")
+                        if sub.count() > 0:
+                            sub.first.click(timeout=5000)
+                    except Exception:
+                        pass
+                    page.wait_for_timeout(4500)
+                    if CAPTCHA_PAT.search(page.content()):
+                        raise CaptchaBlockedError("目标 Webcast 提交登记后触发真人验证码，无法自动抓取。")
+
+                # 尝试点击播放器 Play 按钮触发流加载（仅限 button / role=button，避免误点全局导航 <a>）
+                page.evaluate("""() => {
+                    const btns = [...document.querySelectorAll('button, [role=button]')];
+                    for (const b of btns) {
+                        const t = (b.innerText || b.getAttribute('aria-label') || b.title || '').toLowerCase();
+                        if (/play|listen|launch|watch|start/.test(t)) { try { b.click(); } catch(e){} }
+                    }
+                    const media = document.querySelector('audio, video');
+                    if (media) { try { media.play(); } catch(e){} }
+                }""")
+                page.wait_for_timeout(4500)
+
+            # 检查页面内 <audio>/<video> src 或内联脚本中的 .m3u8/.mp3 URL
+            if not captured:
+                dom_urls = page.evaluate("""() => {
+                    const out = [];
+                    document.querySelectorAll('audio, video, source').forEach(el => {
+                        if (el.src) out.push(el.src);
+                    });
+                    return out;
+                }""")
+                for u in dom_urls:
+                    if STREAM_EXT_PAT.search(u):
+                        captured.append((2, u, {"Referer": page.url}))
+                for m in re.finditer(r'https?://[^\s"\'<>]+(?:\.m3u8|\.mp3|\.m4a|\.mp4)[^\s"\'<>]*', page.content(), re.I):
+                    captured.append((2, m.group(0), {"Referer": page.url}))
+
+            cookies = ctx.cookies()
+            cookie_hdr = "; ".join(f"{c['name']}={c['value']}" for c in cookies)
+            if not page_title:
+                page_title = (page.title() or "").strip()
+        finally:
+            try:
+                browser.close()
+            except Exception:
+                pass
 
     # 优先选择 clipped_hls_manifest_url -> .m3u8 -> .mp3/.m4a
     def _rank(item):
@@ -575,16 +664,20 @@ def _capture_with_playwright(webcast_url, out_dir, config=None):
                 hdr["Cookie"] = cookie_hdr
             ordered.append((u, hdr))
 
-    for stream_url, hdr in ordered[:5]:
-        raw_out = _download_stream_fast(stream_url, hdr, out_dir, stem="captured_audio")
-        if raw_out:
-            return raw_out, page_title
+    for idx, (stream_url, hdr) in enumerate(ordered[:5]):
+        try:
+            raw_out = _download_stream_fast(stream_url, hdr, out_dir, stem=f"captured_audio_{idx}")
+            if raw_out:
+                return raw_out, page_title
+        except Exception as de:
+            print(f"[WARN] Candidate stream #{idx} failed: {de}")
 
     raise RuntimeError("未能从该 Webcast 页面拦截到可下载的音频流，建议用浏览器保存音频后拖入 Google Drive 文件夹。")
 
 
 def download_and_slice_webcast(webcast_url, work_dir, config=None):
     """下载任意 Webcast 音频并按 10 分钟切片，返回 (chunk_paths, detected_title)。"""
+    webcast_url = _validate_external_http_url(webcast_url)
     raw_file = None
     title = ""
 
@@ -670,25 +763,45 @@ def _gemini_file_api_transcribe(api_key, chunk_path, prompt):
             )
             with urllib.request.urlopen(chk_req, timeout=15) as r:
                 st = json.loads(r.read().decode("utf-8"))
-            if st.get("state") == "ACTIVE":
+            fstate = st.get("state")
+            if fstate == "ACTIVE":
                 break
+            if fstate == "FAILED":
+                raise RuntimeError(f"Gemini File API 音频预处理失败: {st.get('error', {})}")
             time.sleep(2)
 
         last_err = None
-        for model in vault_sync.VAULT_MODELS[:3]:
+        for model in vault_sync.VAULT_MODELS[:4]:
+            if not gemini_client.is_model_available(model):
+                continue
             try:
                 gen_url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={urllib.parse.quote(api_key)}"
                 payload = {
                     "contents": [{"parts": [{"fileData": {"mimeType": "audio/mp4", "fileUri": file_uri}}, {"text": prompt}]}],
                     "generationConfig": {"temperature": 0.1, "maxOutputTokens": 8192},
                 }
-                res = vault_sync.http_json(gen_url, method="POST", payload=payload, timeout=180)
+                req = urllib.request.Request(
+                    gen_url,
+                    data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                    headers={"Content-Type": "application/json; charset=utf-8"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=180) as gresp:
+                    res = json.loads(gresp.read().decode("utf-8", errors="replace"))
                 parts = (((res.get("candidates") or [{}])[0].get("content") or {}).get("parts") or [])
-                txt = "\n".join(p.get("text", "") for p in parts).strip()
+                txt = "\n".join(p.get("text", "") for p in parts if p.get("text") and not p.get("thought")).strip()
                 if txt:
                     return txt
+            except urllib.error.HTTPError as he:
+                last_err = he
+                if he.code == 404:
+                    gemini_client.mark_model_dead(model)
+                elif he.code in (429, 503):
+                    gemini_client.mark_model_cooldown(model, 180)
             except Exception as e:
                 last_err = e
+                if isinstance(e, TimeoutError) or "timed out" in str(e).lower():
+                    gemini_client.mark_model_cooldown(model, 180)
         if last_err:
             raise last_err
         return ""
@@ -703,13 +816,16 @@ def _gemini_file_api_transcribe(api_key, chunk_path, prompt):
             pass
 
 
-def transcribe_audio_chunks(chunk_paths, stock, desk_doc, api_keys):
+def transcribe_audio_chunks(chunk_paths, stock, desk_doc, api_keys, deadline=None):
     """逐片原生听音转写为 100% 完整英文逐字稿。"""
     glossary = _build_domain_glossary(stock, desk_doc)
     keys = vault_sync.parse_api_keys(api_keys) if isinstance(api_keys, str) else list(api_keys)
     parts_txt = []
+    failed_indices = []
 
     for idx, cpath in enumerate(chunk_paths):
+        if deadline and deadline - time.time() < 35:
+            raise TimeoutError(f"接近运行时间上限，第 {idx+1}/{len(chunk_paths)} 段音频未转写")
         prompt = (
             f"You are a professional biotech equity research transcriptionist.\n"
             f"Transcribe this audio segment (Part {idx+1} of {len(chunk_paths)}) for {stock['ticker']} ({stock['company']}) "
@@ -726,10 +842,12 @@ def transcribe_audio_chunks(chunk_paths, stock, desk_doc, api_keys):
             with open(cpath, "rb") as f:
                 raw_bytes = f.read()
             text, _ = vault_sync.call_gemini_with_rotation(
-                keys, prompt, inline_bytes=raw_bytes, inline_mime="audio/mp4", expect_json=False, deep_thinking=False
+                keys, prompt, inline_bytes=raw_bytes, inline_mime="audio/mp4", expect_json=False, deep_thinking=False, deadline=deadline
             )
         if not text:
             for k in keys:
+                if deadline and deadline - time.time() < 35:
+                    break
                 try:
                     text = _gemini_file_api_transcribe(k, cpath, prompt)
                     if text:
@@ -738,6 +856,14 @@ def transcribe_audio_chunks(chunk_paths, stock, desk_doc, api_keys):
                     print(f"[WARN] File API transcribe retry on key: {e}")
         if text:
             parts_txt.append(f"--- Part {idx+1} ---\n{text.strip()}")
+        else:
+            failed_indices.append(idx + 1)
+            print(f"[WARN] Audio chunk Part {idx+1}/{len(chunk_paths)} produced empty transcript for {stock['ticker']}")
+
+    if failed_indices and (len(chunk_paths) <= 2 or len(failed_indices) > 1):
+        raise RuntimeError(f"音频转写缺失关键分段 Part {failed_indices}，中止归档以防丢失 Q&A")
+    if failed_indices:
+        parts_txt.append(f"[⚠️ 注意：原始音频第 {failed_indices} 段转写失败，该时段内容可能缺失，请结合原音频复核]")
     return "\n\n".join(parts_txt).strip()
 
 
@@ -767,23 +893,31 @@ def _build_english_transcript_pdf_bytes(title, subtitle, transcript_text):
     <div class="sub">{html.escape(subtitle)}</div>
     {"".join(html_paragraphs)}
     """
-    story = fitz.Story(html=story_html)
-    mediabox = fitz.paper_rect("letter")
+    import pymupdf
+
+    story = pymupdf.Story(html=story_html)
+    mediabox = pymupdf.paper_rect("letter")
     where = mediabox + (42, 42, -42, -42)
-    writer = fitz.DocumentWriter(io_bytes := __import__("io").BytesIO())
-    more = 1
-    while more:
-        dev = writer.begin_page(mediabox)
-        more, _ = story.place(where)
-        story.draw(dev, None)
-        writer.end_page()
-    writer.close()
+    io_bytes = io.BytesIO()
+    writer = pymupdf.DocumentWriter(io_bytes)
+    try:
+        more = 1
+        while more:
+            dev = writer.begin_page(mediabox)
+            more, _ = story.place(where)
+            story.draw(dev, None)
+            writer.end_page()
+    finally:
+        writer.close()
     return io_bytes.getvalue()
 
 
-def _upload_raw_pdf_to_drive(access_token, folder_id, filename, pdf_bytes):
+def _upload_raw_pdf_to_drive(access_token, folder_id, filename, pdf_bytes, existing_file_id=None):
     boundary = "===webcast_raw_pdf_boundary==="
-    meta = json.dumps({"name": filename, "parents": [folder_id]}).encode("utf-8")
+    meta_obj = {"name": filename}
+    if not existing_file_id:
+        meta_obj["parents"] = [folder_id]
+    meta = json.dumps(meta_obj, ensure_ascii=False).encode("utf-8")
     body = (
         f"--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n".encode("utf-8")
         + meta
@@ -791,17 +925,26 @@ def _upload_raw_pdf_to_drive(access_token, folder_id, filename, pdf_bytes):
         + pdf_bytes
         + f"\r\n--{boundary}--\r\n".encode("utf-8")
     )
-    req = urllib.request.Request(
-        "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,webViewLink",
-        data=body,
-        method="POST",
-        headers={
-            "Authorization": f"Bearer {access_token}",
-            "Content-Type": f"multipart/related; boundary={boundary}",
-        },
+    if existing_file_id:
+        url = f"https://www.googleapis.com/upload/drive/v3/files/{existing_file_id}?uploadType=multipart&fields=id,webViewLink"
+        method = "PATCH"
+    else:
+        url = "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,webViewLink"
+        method = "POST"
+    raw = vault_sync._drive_urlopen_read(
+        lambda: urllib.request.Request(
+            url,
+            data=body,
+            method=method,
+            headers={
+                "Authorization": f"Bearer {access_token}",
+                "Content-Type": f"multipart/related; boundary={boundary}",
+            },
+        ),
+        timeout=60,
+        max_attempts=4,
     )
-    with urllib.request.urlopen(req, timeout=60) as resp:
-        info = json.loads(resp.read().decode("utf-8"))
+    info = json.loads(raw.decode("utf-8"))
     return info.get("webViewLink") or f"https://drive.google.com/file/d/{info['id']}/view"
 
 
@@ -830,22 +973,23 @@ def finalize_transcript_to_vault_and_desk(
     vault_tree = vault_sync.ensure_vault_folders(access_token, [stock], api_keys=api_keys, auto_discover_new=False)
     folder_id = vault_tree["stocks"][ticker]["internal"]["id"]
 
-    # 1. 生成并上传英文逐字稿 PDF
+    # 1. 先在内存中生成英文原稿 PDF 并完成左英右中双栏翻译，再按 [译].pdf -> 原稿 PDF 顺序幂等 upsert 上传（防双翻竞态与同名副本）
     raw_pdf_bytes = _build_english_transcript_pdf_bytes(
         f"[{ticker}] {conf_title or base_name} — Verbatim Transcript",
         f"Company: {stock['company']} | Date: {event_date} | Source: {source_url or 'Audio'}",
         transcript_text,
     )
     raw_pdf_name = f"{base_name}.pdf"
-    raw_pdf_link = _upload_raw_pdf_to_drive(access_token, folder_id, raw_pdf_name, raw_pdf_bytes)
-
-    # 2. 调用 vault_sync 生成左英右中双栏全文 [译].pdf
     dual_pdf_bytes, summary, bilingual_md = vault_sync.translate_pdf_preserve_layout_side_by_side(
         api_keys, stock, role_label, raw_pdf_name, raw_pdf_bytes, deadline=deadline
     )
+
+    clean_base = re.sub(r"(\[译\]|【译】)+$", "", base_name.strip())
+    existing_dual = vault_sync._drive_find_file_by_name(access_token, folder_id, f"{clean_base}[译].pdf")
+    existing_dual_id = existing_dual["id"] if existing_dual else None
     if dual_pdf_bytes:
         dual_pdf_link, doc_link = vault_sync.upload_pdf_bytes_to_drive(
-            access_token, folder_id, base_name, dual_pdf_bytes
+            access_token, folder_id, base_name, dual_pdf_bytes, existing_file_id=existing_dual_id
         )
     else:
         styled_html = vault_sync.markdown_to_styled_html(
@@ -858,8 +1002,14 @@ def finalize_transcript_to_vault_and_desk(
             access_token, folder_id, base_name, styled_html
         )
 
+    existing_raw = vault_sync._drive_find_file_by_name(access_token, folder_id, raw_pdf_name)
+    raw_pdf_link = _upload_raw_pdf_to_drive(
+        access_token, folder_id, raw_pdf_name, raw_pdf_bytes,
+        existing_file_id=(existing_raw["id"] if existing_raw else None),
+    )
+
     bj_time = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=8)).strftime("%Y-%m-%d %H:%M:%S")
-    v_id = f"WC_{ticker}_{hash(raw_pdf_name) & 0xffffffff:x}"
+    v_id = f"WC_{ticker}_{hashlib.sha1(raw_pdf_name.encode('utf-8')).hexdigest()[:12]}"
     vault_sync.append_vault_sheet_row(
         access_token,
         [bj_time, ticker, role_label, raw_pdf_name, summary, dual_pdf_link, doc_link, raw_pdf_link, v_id],
@@ -917,7 +1067,7 @@ def finalize_transcript_to_vault_and_desk(
                 },
             }
             if prop_summary:
-                extra_payload["summary"] = prop_summary[:600]
+                extra_payload["summary"] = prop_summary[:1500]
             _update_job_status(
                 job_doc,
                 "pending",
@@ -962,11 +1112,13 @@ def process_audio_drive_file(
     desk_doc = desk_bridge.get_doc("tickers", stock["ticker"], timeout=6) if desk_bridge.is_enabled() else {}
 
     with tempfile.TemporaryDirectory() as tmpdir:
-        in_path = os.path.join(tmpdir, fname)
+        raw_ext = os.path.splitext(fname)[1].lower()
+        safe_ext = raw_ext if re.match(r"^\.[a-z0-9]{1,8}$", raw_ext) else ".bin"
+        in_path = os.path.join(tmpdir, f"input_media{safe_ext}")
         with open(in_path, "wb") as f:
             f.write(audio_bytes)
         chunks = _slice_audio_to_m4a_chunks(in_path, tmpdir, segment_seconds=600)
-        transcript_text = transcribe_audio_chunks(chunks, stock, desk_doc, api_keys)
+        transcript_text = transcribe_audio_chunks(chunks, stock, desk_doc, api_keys, deadline=deadline)
         if not transcript_text or len(transcript_text) < 100:
             raise RuntimeError("音频转写结果为空或过短")
         return finalize_transcript_to_vault_and_desk(
@@ -1167,34 +1319,35 @@ def _discover_ir_webcasts_with_playwright(ir_url, extra_urls=None, max_wait=25):
 
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
-        ctx = browser.new_context(
-            user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-        )
-        page = ctx.new_page()
-        visited = set()
-        candidates = []
-        for eu in (extra_urls or []):
-            u_clean = str(eu or "").strip()
-            if u_clean.startswith("http") and u_clean not in candidates:
-                candidates.append(u_clean)
-        if ir_url and any(k in ir_url.lower() for k in ("event", "present", "webcast")) and ir_url not in candidates:
-            candidates.append(ir_url)
-        if base:
-            candidates.extend([
-                base,
-                f"{base}/news-events/events",
-                f"{base}/events",
-                f"{base}/events-and-presentations",
-                f"{base}/news-events/events-presentations",
-                f"{base}/news-and-events/events",
-                f"{base}/news-and-events/events-and-presentations",
-                f"{base}/events/default.aspx",
-                f"{base}/events-and-presentations/default.aspx",
-            ])
-
+        end_t = time.time() + max_wait
         try:
-            # 先访问首页/IR页，动态发现真实的 Events & Presentations 导航链接
+            ctx = browser.new_context(
+                user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+            )
+            page = ctx.new_page()
+            visited = set()
+            candidates = []
+            for eu in (extra_urls or []):
+                u_clean = str(eu or "").strip()
+                if u_clean.startswith("http") and u_clean not in candidates:
+                    candidates.append(u_clean)
+            if ir_url and any(k in ir_url.lower() for k in ("event", "present", "webcast")) and ir_url not in candidates:
+                candidates.append(ir_url)
             if base:
+                candidates.extend([
+                    base,
+                    f"{base}/news-events/events",
+                    f"{base}/events",
+                    f"{base}/events-and-presentations",
+                    f"{base}/news-events/events-presentations",
+                    f"{base}/news-and-events/events",
+                    f"{base}/news-and-events/events-and-presentations",
+                    f"{base}/events/default.aspx",
+                    f"{base}/events-and-presentations/default.aspx",
+                ])
+
+            # 先访问首页/IR页，动态发现真实的 Events & Presentations 导航链接
+            if base and time.time() < end_t:
                 try:
                     page.goto(base, wait_until="domcontentloaded", timeout=20000)
                     page.wait_for_timeout(1500)
@@ -1213,6 +1366,8 @@ def _discover_ir_webcasts_with_playwright(ir_url, extra_urls=None, max_wait=25):
 
             detail_pages = []
             for target in candidates[:6]:
+                if time.time() >= end_t:
+                    break
                 if target in visited:
                     continue
                 visited.add(target)
@@ -1255,6 +1410,8 @@ def _discover_ir_webcasts_with_playwright(ir_url, extra_urls=None, max_wait=25):
             # 若列表页仅放了事件详情子页，跟进打开最多 4 个子页提取外部 Webcast 链接
             if not found and detail_pages:
                 for dp in detail_pages[:4]:
+                    if time.time() >= end_t:
+                        break
                     if dp in visited:
                         continue
                     visited.add(dp)
@@ -1286,7 +1443,10 @@ def _discover_ir_webcasts_with_playwright(ir_url, extra_urls=None, max_wait=25):
                     except Exception:
                         continue
         finally:
-            browser.close()
+            try:
+                browser.close()
+            except Exception:
+                pass
 
     dedup = []
     seen = set()
@@ -1527,10 +1687,31 @@ def process_queued_desk_webcasts(access_token, config, portfolio, send_pushplus_
         return 0
 
     try:
-        all_props = desk_bridge.list_collection("proposals", timeout=8)
+        all_props = desk_bridge.query_proposals_by_status(
+            ["queued_webcast", "scheduled_webcast", "transcribing", "pending", "applied"], timeout=10
+        )
     except Exception as e:
         print(f"[WARN] Failed listing webcast queue: {e}")
         return 0
+
+    # 回收因 Actions 16 分钟强杀或线程中断卡死在 transcribing 超过 25 分钟的僵尸任务
+    now_utc_wc = datetime.datetime.now(datetime.timezone.utc)
+    for pid, pdoc in list(all_props.items()):
+        if pdoc.get("status") != "transcribing":
+            continue
+        started_dt = _parse_iso_utc(pdoc.get("transcribingStartedAt") or pdoc.get("createdAt"))
+        if not started_dt or (now_utc_wc - started_dt).total_seconds() < 25 * 60:
+            continue
+        retries = int(pdoc.get("retryCount") or 0) + 1
+        new_status = "queued_webcast" if retries < 3 else "webcast_error"
+        pdoc["id"] = pid
+        _update_job_status(
+            pdoc,
+            new_status,
+            "上次转写因超时中断，已自动重新排队…" if new_status == "queued_webcast" else "多次转写超时失败，请保存音频拖入 Google Drive 文件夹兜底。",
+            extra={"retryCount": retries},
+        )
+        print(f"[INFO] Recovered stale transcribing webcast {pid} -> {new_status} (retry {retries})")
 
     try:
         promote_and_sweep_ir_webcasts(
@@ -1568,7 +1749,12 @@ def process_queued_desk_webcasts(access_token, config, portfolio, send_pushplus_
         desk_doc = desk_bridge.get_doc("tickers", sym, timeout=6) or {}
 
         print(f"[INFO] Starting webcast transcription job {job['id']} for {sym}: {url}")
-        _update_job_status(job, "transcribing", "正在打开播放器并抓取音频流…")
+        _update_job_status(
+            job,
+            "transcribing",
+            "正在打开播放器并抓取音频流…",
+            extra={"transcribingStartedAt": datetime.datetime.now(datetime.timezone.utc).isoformat()},
+        )
 
         try:
             with tempfile.TemporaryDirectory() as tmpdir:
@@ -1583,7 +1769,7 @@ def process_queued_desk_webcasts(access_token, config, portfolio, send_pushplus_
                     f"已抓取音频并切分为 {len(chunks)} 段（每段 10 分钟），正在调用 Gemini 原生听音转写完整英文逐字稿…",
                     extra={"confTitle": final_title},
                 )
-                transcript_text = transcribe_audio_chunks(chunks, stock, desk_doc, api_keys)
+                transcript_text = transcribe_audio_chunks(chunks, stock, desk_doc, api_keys, deadline=deadline)
                 if not transcript_text or len(transcript_text) < 120:
                     raise RuntimeError("音频转写结果为空或过短，可能尚未开始播放")
 
