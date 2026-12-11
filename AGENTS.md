@@ -72,3 +72,11 @@
   - **音频嗅探转译 (`webcast_pipeline.py`)**：自动预约会议（无论是否已有音频链接 `wurl`）一律先查云盘是否已有、再优先查 StockAnalysis 免费实录，仅在未收录时才降级触发 Playwright 嗅探抓流 + `ffmpeg` **10 分钟（600s）** 切片 + Gemini 听音生成完整英文逐字稿与双语 PDF（同样支持云盘直接拖入音频文件）。
 - **网页端文本导入队列 (`import_worker.py`)**：
   - 在后台线程消费 Firestore `proposals` 中 `status="queued_import"` 的粘贴文本解析任务，采用乐观锁抢占与僵尸 `parsing` 回收，完成后转为 `pending` 待审核。
+
+---
+
+## 3. 跨仓库关联系统与跨对话记忆同步
+- **关联前端与实盘同步仓库 (`liwenzhong3312-a11y/biotech-research-desk`)**：
+  - 部署于 `https://biotech-desk-neo664.web.app`；其中 `daily_sync.yml`（由 GAS 看门狗每日 `05:20 BJ` 触发）**已接通 IBKR Flex Web Service（只读）**，自动将实盘持仓均价、股数与仓位占比写入主控表 `Portfolio!E:F`。
+- **全对话共享动态记忆账本 (`PROJECT_MEMORY.md`)**：
+  - 本项目所有对话（含本地平行对话、新开对话及云端 Remote Agents）均以 `AGENTS.md` 与根目录 `PROJECT_MEMORY.md` 为唯一事实源；任何对话在完成外部接入配置、里程碑落地或交易规则约定后，须同步更新 `PROJECT_MEMORY.md`（架构变动同步更新本文件）并推送至 `origin/main`。
