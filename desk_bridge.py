@@ -47,6 +47,13 @@ _COMP_STOPWORDS = frozenset({
     "BIOTECH", "BIOTECHNOLOGY", "BIOPHARMA", "BIO", "MED", "MEDICAL", "MEDICINE",
     "RNA", "DNA", "LAB", "LABS", "NEW", "ONE", "DRUG", "DRUGS", "GENE", "GENES",
     "CELL", "CELLS", "PHASE", "TRIAL", "TRIALS", "STUDY", "GROUP", "HOLDINGS",
+    "SCIENCES", "SCIENCE", "LIFE", "HEALTH", "HEALTHCARE", "ONCOLOGY", "GENETICS",
+    "GENOMICS", "IMMUNOLOGY", "CLINICAL", "RESEARCH", "LABORATORIES", "TECHNOLOGIES",
+    "TECHNOLOGY", "DISCOVERY", "DISCOVERIES", "SOLUTIONS", "SYSTEMS", "PRODUCTS",
+    "GLOBAL", "INTERNATIONAL", "COMPANY", "LIMITED", "CORPORATION", "HOLDING",
+    "PARTNERS", "VENTURES", "THERAPY", "THERAPIES", "BIOLOGICS", "MEDICINES",
+    "SCIENTIFIC", "CONFERENCE", "ANNUAL", "INVESTOR", "RESULT", "RESULTS",
+    "UPDATE", "CALL", "WEBCAST",
 })
 
 
@@ -1116,9 +1123,9 @@ def notify_competitor_webcast(sym, company, conf_title, summary, pdf_link, timeo
     tk = str(sym or "").upper().strip()
     docs, comp_map = _refresh_caches(timeout=timeout)
     targets = set(comp_map.get(tk, set()))
-    blob_up = f"{conf_title} {company}".upper()
+    company_up = str(company or "").upper()
     for kw, syms in comp_map.items():
-        if _match_comp_kw(kw, blob_up):
+        if kw not in _COMP_STOPWORDS and _match_comp_kw(kw, company_up):
             targets.update(syms)
     bj_today = _today_bj()
     sent = 0

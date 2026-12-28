@@ -332,6 +332,7 @@ def find_matching_transcript(ticker, event_date="", conf_title="", max_age_days=
         dt_str = str(it.get("eventDate") or "")[:10]
         tit = str(it.get("eventTitle") or "").lower()
         slug = str(it.get("detailSlug") or "").lower()
+        item_blob = f"{tit} {slug} {str(it.get('summaryShort') or '').lower()}"
         if not re.match(r"^\d{4}-\d{2}-\d{2}$", dt_str):
             continue
         it_dt = datetime.datetime.strptime(dt_str, "%Y-%m-%d").replace(tzinfo=datetime.timezone.utc)
@@ -340,12 +341,14 @@ def find_matching_transcript(ticker, event_date="", conf_title="", max_age_days=
         if target_dt:
             diff_days = abs((it_dt - target_dt).days)
             if diff_days <= 3:
-                if not kw_tokens or any(k in tit or k in slug for k in kw_tokens):
+                if not kw_tokens or any(k in item_blob for k in kw_tokens):
                     return it
                 # 同日仅有 1 场且无其它强冲突词时直接命中
                 if diff_days <= 1:
                     return it
-        elif kw_tokens and any(k in tit or k in slug for k in kw_tokens):
+            elif diff_days <= 7 and kw_tokens and any(k in item_blob for k in kw_tokens):
+                return it
+        elif kw_tokens and any(k in item_blob for k in kw_tokens):
             age_days = (now_utc - it_dt).days
             if 0 <= age_days <= max_age_days:
                 return it
@@ -505,6 +508,58 @@ def collect_drive_filenames_by_ticker(access_token, stocks, vault_knowledge=None
     return files_by_tk
 
 
+def _dismiss_superseded_webcast_errors(existing_props, sym, dt_str, event_title, summary_short):
+    """StockAnalysis 实录补齐并转译完成后，自动收口同场次遗留的 webcast_error/queued_webcast/scheduled_webcast。"""
+    if not existing_props or not desk_bridge.is_enabled():
+        return 0
+    if not re.match(r"^\d{4}-\d{2}-\d{2}$", str(dt_str or "")):
+        return 0
+    try:
+        ev_dt = datetime.datetime.strptime(dt_str, "%Y-%m-%d")
+    except Exception:
+        return 0
+    sa_blob = f"{event_title} {summary_short}".lower()
+    now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    dismissed = 0
+    for pid, pdoc in list(existing_props.items()):
+        if not isinstance(pdoc, dict):
+            continue
+        if str(pdoc.get("sym") or "").upper().strip() != sym:
+            continue
+        if pdoc.get("status") not in ("webcast_error", "queued_webcast", "scheduled_webcast"):
+            continue
+        p_dt_str = str(pdoc.get("eventDate") or "")[:10]
+        if not re.match(r"^\d{4}-\d{2}-\d{2}$", p_dt_str):
+            continue
+        try:
+            p_dt = datetime.datetime.strptime(p_dt_str, "%Y-%m-%d")
+        except Exception:
+            continue
+        diff_days = abs((p_dt - ev_dt).days)
+        if diff_days > 7:
+            continue
+        p_kws = _extract_conf_tokens(pdoc.get("confTitle") or "")
+        if diff_days <= 2 or (p_kws and any(k in sa_blob for k in p_kws)):
+            patch_payload = {
+                "status": "dismissed",
+                "doneAt": now_iso,
+                "summary": "已由 StockAnalysis 官方文字实录自动补齐并转译完成，旧音频抓流任务自动归档。",
+            }
+            try:
+                desk_bridge.patch_doc(
+                    "proposals",
+                    pid,
+                    patch_payload,
+                    timeout=8,
+                    update_mask=list(patch_payload.keys()),
+                )
+                pdoc["status"] = "dismissed"
+                dismissed += 1
+            except Exception as de:
+                print(f"[WARN] Failed dismissing superseded webcast {pid}: {de}")
+    return dismissed
+
+
 def sync_stockanalysis_transcripts(
     access_token,
     config,
@@ -642,6 +697,13 @@ def sync_stockanalysis_transcripts(
                     seen_slugs.add(key)
                     processed += 1
                     print(f"[INFO] StockAnalysis processed {sym} {slug} ({res.get('chars')} chars)")
+                    _dismiss_superseded_webcast_errors(
+                        existing_props,
+                        sym,
+                        dt_str,
+                        res.get("eventTitle") or ev_title_str,
+                        res.get("summaryShort") or it.get("summaryShort") or "",
+                    )
                 else:
                     print(f"[WARN] StockAnalysis skipped {sym} {slug}: {res.get('error')}")
             except Exception as pe:

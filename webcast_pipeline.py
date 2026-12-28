@@ -1780,6 +1780,46 @@ def process_queued_desk_webcasts(access_token, config, portfolio, send_pushplus_
         stock = portfolio_map.get(sym) or {"ticker": sym, "company": sym, "keywords": [sym]}
         desk_doc = desk_bridge.get_doc("tickers", sym, timeout=6) or {}
 
+        # 0. 云盘已有覆盖检查（防止直入 queued_webcast 或点击重试时重复抓流）
+        try:
+            import stockanalysis_transcripts
+            dfiles = stockanalysis_transcripts.collect_drive_filenames_by_ticker(access_token, [stock]).get(sym, set())
+            if stockanalysis_transcripts.is_transcript_covered_by_drive(event_date, conf_title, "", dfiles, ticker=sym):
+                note_msg = f"云盘已存在该场会议实录/纪要，跳过音频抓流（{datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%d')}）"
+                _update_job_status(
+                    job,
+                    "dismissed",
+                    note_msg,
+                    extra={"doneAt": datetime.datetime.now(datetime.timezone.utc).isoformat()},
+                )
+                desk_bridge.complete_ticker_session(sym, conf_title, event_date, "", summary_note=note_msg)
+                print(f"[INFO] Skipped queued_webcast for {sym} ({event_date}): already covered in Google Drive.")
+                continue
+        except Exception as dce:
+            print(f"[WARN] Drive coverage check before queued_webcast failed for {sym}: {dce}")
+
+        # 1. StockAnalysis 优先检查（无论是否已有 webcastUrl 或用户手动重试，一律先查免费官方文字实录）
+        try:
+            import stockanalysis_transcripts
+            sa_hit = stockanalysis_transcripts.find_matching_transcript(sym, event_date, conf_title, max_age_days=60)
+            if sa_hit:
+                sa_res = stockanalysis_transcripts.process_single_transcript(
+                    access_token=access_token,
+                    config=config,
+                    stock=stock,
+                    item=sa_hit,
+                    send_pushplus_fn=send_pushplus_fn,
+                    send_push=bool(send_pushplus_fn),
+                    job_doc=job,
+                    deadline=deadline,
+                )
+                if sa_res.get("ok"):
+                    processed += 1
+                    print(f"[INFO] Resolved queued_webcast via StockAnalysis for {sym}: {sa_hit.get('detailSlug')}")
+                    continue
+        except Exception as sae:
+            print(f"[WARN] StockAnalysis pre-check before queued_webcast failed for {sym}: {sae}")
+
         print(f"[INFO] Starting webcast transcription job {job['id']} for {sym}: {url}")
         _update_job_status(
             job,

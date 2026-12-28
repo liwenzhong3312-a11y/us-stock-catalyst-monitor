@@ -785,6 +785,83 @@ class TestCloudAuditFixes(unittest.TestCase):
         self.assertEqual(len(events), 1)
         self.assertEqual(events[0]["title"], "FOMC Statement")
 
+    def test_competitor_stopwords_block_kod_sciences_false_match_to_arwr(self):
+        fake_docs = {
+            "ARWR": {
+                "name": "Arrowhead Pharmaceuticals",
+                "competitors": [{"company": "Wave Life Sciences", "asset": "WVE-007"}],
+                "alerts": [],
+            }
+        }
+        with patch.object(desk_bridge, "is_enabled", return_value=True), \
+             patch.object(desk_bridge, "list_collection", return_value=fake_docs), \
+             patch.object(desk_bridge, "get_doc", side_effect=lambda c, k, timeout=8: dict(fake_docs.get(k, {}))), \
+             patch.object(desk_bridge, "patch_doc") as mock_patch:
+            desk_bridge._TICKER_CACHE["ts"] = 0.0
+            sent_kod = desk_bridge.notify_competitor_webcast(
+                "KOD", "Kodiak Sciences Inc.", "Study result", "KSI-101 data", "https://drive.google.com/kod"
+            )
+            self.assertEqual(sent_kod, 0)
+            mock_patch.assert_not_called()
+
+            sent_wve = desk_bridge.notify_competitor_webcast(
+                "WVE", "Wave Life Sciences", "Jefferies Conference", "WVE-007 update", "https://drive.google.com/wve"
+            )
+            self.assertEqual(sent_wve, 1)
+            mock_patch.assert_called_once()
+
+    def test_find_matching_transcript_matches_summary_short_halite_within_7d(self):
+        fake_items = [
+            {
+                "detailSlug": "838932-study-result",
+                "eventDate": "2026-12-16",
+                "eventTitle": "Study result",
+                "summaryShort": "In HALITE-1, KB111 achieved strong lesion improvement across target lesions.",
+            }
+        ]
+        fake_now = datetime.datetime(2026, 12, 28, 5, 0, tzinfo=datetime.timezone.utc)
+        with patch.object(stockanalysis_transcripts, "fetch_transcript_list", return_value=fake_items):
+            hit = stockanalysis_transcripts.find_matching_transcript(
+                "KRYS",
+                event_date="2026-12-11",
+                conf_title="Krystal Biotech to Announce Clinical Results from HALITE-1 Study Evaluating KB111",
+                max_age_days=60,
+            )
+            self.assertIsNotNone(hit)
+            self.assertEqual(hit["detailSlug"], "838932-study-result")
+
+    def test_queued_webcast_checks_stockanalysis_before_playwright(self):
+        fake_props = {
+            "wc_krys_halite": {
+                "sym": "KRYS",
+                "status": "queued_webcast",
+                "webcastUrl": "https://example.com/krys-halite",
+                "confTitle": "HALITE-1 Clinical Results",
+                "eventDate": "2026-12-16",
+                "createdAt": "2026-12-16T10:00:00Z",
+            }
+        }
+        fake_sa_hit = {
+            "detailSlug": "838932-study-result",
+            "eventDate": "2026-12-16",
+            "eventTitle": "Study result",
+            "summaryShort": "HALITE-1 KB111 results",
+        }
+        with patch.object(desk_bridge, "is_enabled", return_value=True), \
+             patch.object(desk_bridge, "query_proposals_by_status", return_value=fake_props), \
+             patch.object(desk_bridge, "get_doc", return_value={}), \
+             patch.object(webcast_pipeline, "promote_and_sweep_ir_webcasts", return_value=0), \
+             patch.object(stockanalysis_transcripts, "collect_drive_filenames_by_ticker", return_value={}), \
+             patch.object(stockanalysis_transcripts, "find_matching_transcript", return_value=fake_sa_hit), \
+             patch.object(stockanalysis_transcripts, "process_single_transcript", return_value={"ok": True, "chars": 55000}) as mock_sa_proc, \
+             patch.object(webcast_pipeline, "download_and_slice_webcast") as mock_pw:
+            cnt = webcast_pipeline.process_queued_desk_webcasts(
+                "gtok", {"GEMINI_API_KEY": "k1"}, [{"ticker": "KRYS", "company": "Krystal Biotech"}]
+            )
+            self.assertEqual(cnt, 1)
+            mock_sa_proc.assert_called_once()
+            mock_pw.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()
