@@ -158,6 +158,46 @@ def build_verbatim_transcript_text(tq):
             if para_texts:
                 lines.append("\n".join(para_texts))
                 lines.append("")
+    else:
+        compact_turns = tq.get("compactTurns") or []
+        speakers = tq.get("speakers") or []
+        for item in compact_turns:
+            if not isinstance(item, (list, tuple)) or len(item) < 2:
+                continue
+            sp_idx, paras = item[0], item[1]
+            meta_parts = []
+            if isinstance(sp_idx, int) and 0 <= sp_idx < len(speakers):
+                sp = speakers[sp_idx]
+                if isinstance(sp, (list, tuple)):
+                    meta_parts = [str(p).strip() for p in sp[:3] if p and str(p).strip()]
+                elif isinstance(sp, dict):
+                    meta_parts = [
+                        str(sp.get(k) or "").strip()
+                        for k in ("name", "role", "company")
+                        if sp.get(k) and str(sp.get(k)).strip()
+                    ]
+            if meta_parts:
+                lines.append(f"[{ ' | '.join(meta_parts) }]")
+            para_texts = []
+            if isinstance(paras, list):
+                for p in paras:
+                    if isinstance(p, list):
+                        parts = []
+                        for seg_obj in p:
+                            if isinstance(seg_obj, str) and seg_obj.strip():
+                                parts.append(seg_obj.strip())
+                            elif isinstance(seg_obj, dict) and seg_obj.get("text"):
+                                parts.append(str(seg_obj["text"]).strip())
+                        seg = " ".join(parts).strip()
+                        if seg:
+                            para_texts.append(seg)
+                    elif isinstance(p, dict) and p.get("text"):
+                        para_texts.append(str(p["text"]).strip())
+                    elif isinstance(p, str) and p.strip():
+                        para_texts.append(p.strip())
+            if para_texts:
+                lines.append("\n".join(para_texts))
+                lines.append("")
 
     text = "\n".join(lines).strip()
     if len(text) < 400 and tq.get("summaryLongHtml"):

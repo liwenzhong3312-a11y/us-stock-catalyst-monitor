@@ -2212,13 +2212,24 @@ def decode_mime_str(s):
     return "".join(out)
 
 
-def fetch_gmail_imap_events(config, portfolio, processed_ids, max_age_hours=24):
+_GMAIL_SESSION_SKIPPED_IDS = set()
+
+
+def _record_gmail_session_skip(ev_id):
+    if not ev_id:
+        return
+    if len(_GMAIL_SESSION_SKIPPED_IDS) > 2000:
+        _GMAIL_SESSION_SKIPPED_IDS.clear()
+    _GMAIL_SESSION_SKIPPED_IDS.add(ev_id)
+
+
+def fetch_gmail_imap_events(config, portfolio, processed_ids, max_age_hours=24, max_seconds=35):
     """
     高频巡检 Gmail 邮箱：
     1. 区分一手官方 IR 邮件 (alert.gcs-web.com / notified / q4) 与第三方财经媒体快讯 (Seeking Alpha / TipRanks)；
-    2. 若官方邮件正文过短，自动提取邮件超链接抓取完整公告全文与数据表格；
-    3. 第三方突发快讯（如 SA Breaking News 针对 ARWR 等标的之评级/竞品变动）予以保留，推事实但标记无详细长文（跳过解读）；
-    4. 针对专业生科媒体（BioSpace, Endpoints 等）中未匹配特定持仓标的的 Newsletter，打包为【行业速览】要闻汇总。
+    2. 先用轻量头信息 + RFC822.SIZE 预过滤超期、促销、超大无关邮件，并对运行期无关邮件缓存去重，防卡死与 EOF；
+    3. 若官方邮件正文过短，自动提取邮件超链接抓取完整公告全文与数据表格；
+    4. 第三方突发快讯予以保留；专业生科媒体 Newsletter 打包为【行业速览】要闻汇总。
     """
     events = []
     app_pwd = config.get("GMAIL_APP_PASSWORD", "").replace(" ", "").strip()
@@ -2226,6 +2237,8 @@ def fetch_gmail_imap_events(config, portfolio, processed_ids, max_age_hours=24):
     if not app_pwd or "可选" in app_pwd or "请" in app_pwd:
         return events
 
+    deadline = time.time() + max(5.0, float(max_seconds))
+    max_body_bytes = 4 * 1024 * 1024
     mail = None
     try:
         mail = imaplib.IMAP4_SSL("imap.gmail.com", 993, timeout=15)
@@ -2239,69 +2252,132 @@ def fetch_gmail_imap_events(config, portfolio, processed_ids, max_age_hours=24):
         now_utc = datetime.datetime.now(datetime.timezone.utc)
         msg_nums = data[0].split()[-35:]
         for num in reversed(msg_nums):
-            st_h, hdr_data = mail.fetch(num, "(X-GM-MSGID BODY.PEEK[HEADER.FIELDS (MESSAGE-ID FROM SUBJECT DATE)])")
+            if time.time() >= deadline:
+                print(f"[WARN] Gmail IMAP time budget ({max_seconds:.0f}s) reached; stopping scan early with {len(events)} event(s).")
+                break
+            try:
+                st_h, hdr_data = mail.fetch(num, "(X-GM-MSGID RFC822.SIZE BODY.PEEK[HEADER.FIELDS (MESSAGE-ID FROM SUBJECT DATE)])")
+            except (imaplib.IMAP4.abort, OSError) as h_err:
+                print(f"[WARN] Gmail IMAP connection dropped during header fetch: {h_err}")
+                break
             if st_h != "OK" or not hdr_data or not hdr_data[0]:
                 continue
             hdr_meta = hdr_data[0][0].decode("utf-8", errors="ignore") if isinstance(hdr_data[0][0], bytes) else str(hdr_data[0][0])
             gm_m = re.search(r"X-GM-MSGID\s+(\d+)", hdr_meta)
             gas_id = f"GAS_{hex(int(gm_m.group(1)))[2:]}" if gm_m else None
-            hdr_msg = email.message_from_bytes(hdr_data[0][1]) if len(hdr_data[0]) > 1 and isinstance(hdr_data[0][1], bytes) else None
+            sz_m = re.search(r"RFC822\.SIZE\s+(\d+)", hdr_meta, re.IGNORECASE)
+            msg_size = int(sz_m.group(1)) if sz_m else 0
+            hdr_bytes = hdr_data[0][1] if len(hdr_data[0]) > 1 and isinstance(hdr_data[0][1], bytes) else b""
+            hdr_msg = email.message_from_bytes(hdr_bytes) if hdr_bytes else None
             msg_id_hdr = ((hdr_msg.get("Message-ID") if hdr_msg else None) or str(num)).strip()
             gmail_id = "GMAIL_" + hashlib.sha1(msg_id_hdr.encode("utf-8")).hexdigest()[:16]
-            if gmail_id in processed_ids or (gas_id and gas_id in processed_ids):
+            ev_id = gas_id or gmail_id
+            if (
+                gmail_id in processed_ids
+                or (gas_id and gas_id in processed_ids)
+                or gmail_id in _GMAIL_SESSION_SKIPPED_IDS
+                or (gas_id and gas_id in _GMAIL_SESSION_SKIPPED_IDS)
+            ):
                 continue
 
-            st, msg_data = mail.fetch(num, "(BODY.PEEK[])")
+            # 轻量头信息预过滤：超期邮件、订阅确认信、纯售票促销及超大无关邮件直接跳过，不拉正文
+            hdr_subject = decode_mime_str(hdr_msg.get("Subject", "")).strip() if hdr_msg else ""
+            hdr_sender = decode_mime_str(hdr_msg.get("From", "")).strip() if hdr_msg else ""
+            hdr_date = (hdr_msg.get("Date") or "").strip() if hdr_msg else ""
+            hdr_sender_low = hdr_sender.lower()
+            hdr_is_official = any(dom in hdr_sender_low for dom in OFFICIAL_IR_DOMAINS)
+            hdr_is_media = is_biotech_media_sender(hdr_sender)
+
+            hdr_dt = None
+            if hdr_date:
+                try:
+                    hdr_dt = parsedate_to_datetime(hdr_date)
+                    if hdr_dt.tzinfo is None:
+                        hdr_dt = hdr_dt.replace(tzinfo=datetime.timezone.utc)
+                    if (now_utc - hdr_dt).total_seconds() / 3600.0 > max_age_hours:
+                        _record_gmail_session_skip(ev_id)
+                        continue
+                except Exception:
+                    hdr_dt = None
+
+            if re.search(r"(?i)(confirm your subscription|verify your email|welcome to .* investor)", hdr_subject):
+                _record_gmail_session_skip(ev_id)
+                continue
+            if "events@endpointsnews.com" in hdr_sender_low or re.search(r"(?i)^\d+\s*(days?|hours?)\s+to\s+go\b", hdr_subject):
+                processed_ids.add(ev_id)
+                continue
+
+            fetch_spec = "(BODY.PEEK[])"
+            if msg_size > max_body_bytes:
+                if not hdr_is_official and not hdr_is_media:
+                    _record_gmail_session_skip(ev_id)
+                    continue
+                fetch_spec = "(BODY.PEEK[TEXT]<0.131072>)"
+
+            try:
+                st, msg_data = mail.fetch(num, fetch_spec)
+            except (imaplib.IMAP4.abort, OSError) as b_err:
+                print(f"[WARN] Gmail IMAP connection dropped during body fetch: {b_err}")
+                break
             if st != "OK" or not msg_data or not msg_data[0]:
                 continue
             raw_email = msg_data[0][1]
-            msg = email.message_from_bytes(raw_email)
-            ev_id = gas_id or gmail_id
+            if not isinstance(raw_email, (bytes, bytearray)):
+                continue
 
-            subject = decode_mime_str(msg.get("Subject", "(无标题)")).strip()
-            sender = decode_mime_str(msg.get("From", "")).strip()
-            date_hdr = (msg.get("Date") or "").strip()
+            if fetch_spec != "(BODY.PEEK[])":
+                msg = hdr_msg or email.message_from_bytes(b"")
+                body_text = raw_email.decode("utf-8", errors="replace")
+                raw_html = body_text if "<html" in body_text.lower() else ""
+                if raw_html:
+                    body_text = html_to_text(raw_html)
+            else:
+                msg = email.message_from_bytes(raw_email)
+                body_text = ""
+                raw_html = ""
+                if msg.is_multipart():
+                    for part in msg.walk():
+                        ctype = part.get_content_type()
+                        if ctype == "text/plain" and "attachment" not in str(part.get("Content-Disposition", "")):
+                            payload = part.get_payload(decode=True)
+                            if payload:
+                                body_text += payload.decode(part.get_content_charset() or "utf-8", errors="replace")
+                        elif ctype == "text/html":
+                            payload = part.get_payload(decode=True)
+                            if payload:
+                                raw_html += payload.decode(part.get_content_charset() or "utf-8", errors="replace")
+                else:
+                    payload = msg.get_payload(decode=True)
+                    if payload:
+                        body_text = payload.decode(msg.get_content_charset() or "utf-8", errors="replace")
+                        if "<html" in body_text.lower():
+                            raw_html = body_text
+                if not body_text and raw_html:
+                    body_text = html_to_text(raw_html)
 
-            msg_dt = None
-            if date_hdr:
+            subject = decode_mime_str(msg.get("Subject", hdr_subject or "(无标题)")).strip()
+            sender = decode_mime_str(msg.get("From", hdr_sender)).strip()
+            date_hdr = (msg.get("Date") or hdr_date).strip()
+
+            msg_dt = hdr_dt
+            if date_hdr and msg_dt is None:
                 try:
                     msg_dt = parsedate_to_datetime(date_hdr)
                     if msg_dt.tzinfo is None:
                         msg_dt = msg_dt.replace(tzinfo=datetime.timezone.utc)
                     if (now_utc - msg_dt).total_seconds() / 3600.0 > max_age_hours:
+                        _record_gmail_session_skip(ev_id)
                         continue
                 except Exception:
                     pass
 
             # 跳过订阅确认信本身及纯会议售票促销邮件 (如 events@endpointsnews.com)
             if re.search(r"(?i)(confirm your subscription|verify your email|welcome to .* investor)", subject):
+                _record_gmail_session_skip(ev_id)
                 continue
             if "events@endpointsnews.com" in sender.lower() or re.search(r"(?i)^\d+\s*(days?|hours?)\s+to\s+go\b", subject):
                 processed_ids.add(ev_id)
                 continue
-
-            body_text = ""
-            raw_html = ""
-            if msg.is_multipart():
-                for part in msg.walk():
-                    ctype = part.get_content_type()
-                    if ctype == "text/plain" and "attachment" not in str(part.get("Content-Disposition", "")):
-                        payload = part.get_payload(decode=True)
-                        if payload:
-                            body_text += payload.decode(part.get_content_charset() or "utf-8", errors="replace")
-                    elif ctype == "text/html":
-                        payload = part.get_payload(decode=True)
-                        if payload:
-                            raw_html += payload.decode(part.get_content_charset() or "utf-8", errors="replace")
-            else:
-                payload = msg.get_payload(decode=True)
-                if payload:
-                    body_text = payload.decode(msg.get_content_charset() or "utf-8", errors="replace")
-                    if "<html" in body_text.lower():
-                        raw_html = body_text
-
-            if not body_text and raw_html:
-                body_text = html_to_text(raw_html)
 
             cleaned_body = clean_boilerplate_text(body_text)
 
@@ -2422,6 +2498,8 @@ def fetch_gmail_imap_events(config, portfolio, processed_ids, max_age_hours=24):
                             "raw_html": raw_html,
                         }
                     )
+                else:
+                    _record_gmail_session_skip(ev_id)
     except Exception as e:
         print(f"[WARN] Gmail IMAP check error: {e}")
     finally:
@@ -3529,7 +3607,10 @@ def main(duration_minutes=0):
                                 print(f"[WARN] Parallel feed fetch error: {fe}")
 
                     if os.environ.get("ENABLE_GMAIL_IMAP", "0") == "1":
-                        gmail_ev = fetch_gmail_imap_events(config, cur_portfolio, processed_ids, max_age_hours=24)
+                        gmail_budget = min(35, max(8, end_time - time.time() - 20))
+                        gmail_ev = fetch_gmail_imap_events(
+                            config, cur_portfolio, processed_ids, max_age_hours=24, max_seconds=gmail_budget
+                        )
                         collected_events.extend(gmail_ev)
 
                     if now_t - last_media_rss_check >= 180:

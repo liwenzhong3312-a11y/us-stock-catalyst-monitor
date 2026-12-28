@@ -19,6 +19,7 @@ import json
 import os
 import re
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
@@ -46,8 +47,8 @@ _BEA_TITLE_RE = re.compile(
 
 _OFFICIAL_FEEDS = [
     ("FED", "美联储 FOMC", "https://www.federalreserve.gov/feeds/press_monetary.xml"),
-    ("CPI", "美国劳工统计局 CPI", "https://www.bls.gov/feed/cpi.rss"),
-    ("NFP", "美国劳工统计局非农", "https://www.bls.gov/feed/empsit.rss"),
+    ("CPI", "美国劳工统计局 CPI", "https://news.google.com/rss/search?q=site%3Abls.gov%2Fnews.release+%22Consumer+Price+Index%22+when%3A3d&hl=en-US&gl=US&ceid=US:en"),
+    ("NFP", "美国劳工统计局非农", "https://news.google.com/rss/search?q=site%3Abls.gov%2Fnews.release+%22Employment+Situation%22+when%3A3d&hl=en-US&gl=US&ceid=US:en"),
     ("BEA", "美国经济分析局 PCE/GDP", "https://apps.bea.gov/rss/rss.xml"),
 ]
 
@@ -56,19 +57,16 @@ _LAST_SHEET_HB_TS = 0.0
 _LAST_CAL_CACHE = {"ts": 0.0, "events": []}
 
 
-def _fetch_chart_quote(sym, timeout=6):
-    url = f"https://query1.finance.yahoo.com/v8/finance/chart/{urllib.parse.quote(sym)}?range=5d&interval=1d"
-    req = urllib.request.Request(url, headers={"User-Agent": _CHROME_UA, "Accept": "application/json"})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        d = json.loads(resp.read().decode("utf-8", errors="replace"))
-    res = ((d.get("chart") or {}).get("result") or [None])[0]
+def _compute_quote_from_chart_data(sym, res, et_today=None):
+    """基于 Yahoo chart result 计算行情与涨跌（休市/非当日开盘时回退对比前一日收盘）。"""
     if not res:
         return None
     meta = res.get("meta") or {}
     q = ((res.get("indicators") or {}).get("quote") or [{}])[0]
     ts_list = res.get("timestamp") or []
     closes = q.get("close") or []
-    et_today = gemini_client.eastern_now().strftime("%Y-%m-%d")
+    if not et_today:
+        et_today = gemini_client.eastern_now().strftime("%Y-%m-%d")
 
     bars = []
     for t, c in zip(ts_list, closes):
@@ -79,10 +77,27 @@ def _fetch_chart_quote(sym, timeout=6):
             bars.append((dt, float(c)))
 
     hist_bars = [b for b in bars if b[0] < et_today] or bars[:-1]
+    mkt_date = None
+    reg_ts = meta.get("regularMarketTime")
+    if reg_ts:
+        try:
+            mkt_date = gemini_client.eastern_now(
+                datetime.datetime.fromtimestamp(float(reg_ts), tz=datetime.timezone.utc)
+            ).strftime("%Y-%m-%d")
+        except Exception:
+            mkt_date = None
+
     live_px = meta.get("regularMarketPrice")
     if live_px is not None and hist_bars:
         price = float(live_px)
-        prev_close = float(hist_bars[-1][1])
+        is_stale_same_day = (
+            (mkt_date is not None and mkt_date <= hist_bars[-1][0])
+            or (not any(b[0] == et_today for b in bars) and abs(price - hist_bars[-1][1]) < 1e-6)
+        )
+        if is_stale_same_day and len(hist_bars) >= 2:
+            prev_close = float(hist_bars[-2][1])
+        else:
+            prev_close = float(hist_bars[-1][1])
     elif len(bars) >= 2:
         price = float(bars[-1][1])
         prev_close = float(bars[-2][1])
@@ -99,6 +114,15 @@ def _fetch_chart_quote(sym, timeout=6):
     if sym == "^TNX":
         out["chgBps"] = round((price - prev_close) * 100.0, 1)
     return out
+
+
+def _fetch_chart_quote(sym, timeout=6):
+    url = f"https://query1.finance.yahoo.com/v8/finance/chart/{urllib.parse.quote(sym)}?range=5d&interval=1d"
+    req = urllib.request.Request(url, headers={"User-Agent": _CHROME_UA, "Accept": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        d = json.loads(resp.read().decode("utf-8", errors="replace"))
+    res = ((d.get("chart") or {}).get("result") or [None])[0]
+    return _compute_quote_from_chart_data(sym, res)
 
 
 def fetch_macro_market_snapshot(timeout=6):
@@ -173,6 +197,14 @@ def fetch_us_macro_calendar(timeout=10, force=False):
                 data = json.loads(resp.read().decode("utf-8", errors="replace"))
             if isinstance(data, list):
                 raw_items.extend(data)
+        except urllib.error.HTTPError as e:
+            if "nextweek" in u and e.code == 404:
+                continue
+            if e.code == 429:
+                _LAST_CAL_CACHE["ts"] = now_ts - 1200  # 429 冷却 10 分钟
+                print(f"[WARN] ForexFactory calendar rate-limited (429): {u}")
+                continue
+            print(f"[WARN] ForexFactory calendar fetch failed ({u}): {e}")
         except Exception as e:
             print(f"[WARN] ForexFactory calendar fetch failed ({u}): {e}")
 
@@ -302,6 +334,10 @@ def _parse_rss_or_atom_items(xml_bytes, prefix):
         if not it["title"]:
             continue
         if prefix == "BEA" and not _BEA_TITLE_RE.search(it["title"]):
+            continue
+        if prefix == "CPI" and "consumer price index" not in it["title"].lower():
+            continue
+        if prefix == "NFP" and "employment situation" not in it["title"].lower():
             continue
         dt = None
         if it["pub"]:

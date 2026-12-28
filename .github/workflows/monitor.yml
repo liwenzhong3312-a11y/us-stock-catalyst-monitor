@@ -29,7 +29,7 @@ jobs:
         run: pip install --quiet -r requirements.txt
 
       - name: Run Real-Time SEC, Gmail IMAP, Media & Vault Sync
-        timeout-minutes: 16
+        timeout-minutes: 18
         continue-on-error: true
         env:
           PYTHONUNBUFFERED: '1'

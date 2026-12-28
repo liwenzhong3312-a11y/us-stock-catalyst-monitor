@@ -652,5 +652,139 @@ class TestTradeAdvisorRules(unittest.TestCase):
         self.assertNotIn("BREAK_20D_LOW", [h["kind"] for h in hits_suppressed])
 
 
+class TestCloudAuditFixes(unittest.TestCase):
+    def test_stockanalysis_compact_turns_and_speakers_parsing(self):
+        tq = {
+            "eventTitle": "PEAK Topline Results",
+            "eventDate": "2026-12-15",
+            "summaryShort": "Short summary only.",
+            "speakers": [
+                ["Operator", None, None],
+                ["Victor Perlroth", "CEO", "Kodiak Sciences"],
+            ],
+            "compactTurns": [
+                [0, [["Good day, and thank you for standing by.", "Welcome to the PEAK Topline Results webcast."]]],
+                [1, [
+                    ["Thank you, operator.", "We are here to discuss the phase III PEAK study of KSI-101 in MESI."],
+                    ["Patients demonstrated clinically meaningful visual acuity gains at week 24 and durable control through week 52 with favorable safety profile across both dose cohorts."],
+                    ["We plan to engage FDA on the BLA submission pathway in the first half of next year and expand commercial manufacturing readiness accordingly."],
+                ]],
+            ],
+        }
+        txt = stockanalysis_transcripts.build_verbatim_transcript_text(tq)
+        self.assertIn("[Operator]", txt)
+        self.assertIn("[Victor Perlroth | CEO | Kodiak Sciences]", txt)
+        self.assertIn("phase III PEAK study of KSI-101", txt)
+        self.assertGreater(len(txt), 400)
+
+    def test_gmail_imap_prefilters_old_large_and_caches_skipped_without_body_fetch(self):
+        from email.utils import format_datetime
+        now_utc = datetime.datetime.now(datetime.timezone.utc)
+        old_dt = format_datetime(now_utc - datetime.timedelta(hours=40))
+        fresh_dt = format_datetime(now_utc - datetime.timedelta(hours=2))
+
+        msgs = {
+            b"1": (
+                b"1 (X-GM-MSGID 101 RFC822.SIZE 1200 BODY[HEADER.FIELDS (MESSAGE-ID FROM SUBJECT DATE)] {120}",
+                f"Message-ID: <old@example.com>\r\nFrom: foo@bar.com\r\nSubject: Old Email\r\nDate: {old_dt}\r\n\r\n".encode("utf-8"),
+                b"From: foo@bar.com\r\nSubject: Old Email\r\n\r\nOld body text should never be fetched.",
+            ),
+            b"2": (
+                b"2 (X-GM-MSGID 102 RFC822.SIZE 6291456 BODY[HEADER.FIELDS (MESSAGE-ID FROM SUBJECT DATE)] {120}",
+                f"Message-ID: <big@example.com>\r\nFrom: newsletter@unrelated.com\r\nSubject: Huge Attachment\r\nDate: {fresh_dt}\r\n\r\n".encode("utf-8"),
+                b"Huge unrelated body should never be fetched.",
+            ),
+            b"3": (
+                b"3 (X-GM-MSGID 103 RFC822.SIZE 2500 BODY[HEADER.FIELDS (MESSAGE-ID FROM SUBJECT DATE)] {120}",
+                f"Message-ID: <irrel@example.com>\r\nFrom: random@shop.com\r\nSubject: Weekly Coupon\r\nDate: {fresh_dt}\r\n\r\n".encode("utf-8"),
+                f"Message-ID: <irrel@example.com>\r\nFrom: random@shop.com\r\nSubject: Weekly Coupon\r\nDate: {fresh_dt}\r\n\r\nJust a random coupon unrelated to biotech.".encode("utf-8"),
+            ),
+        }
+        fetch_calls = []
+
+        class _FakeIMAP:
+            def __init__(self, *a, **kw):
+                pass
+            def login(self, u, p):
+                return "OK", [b""]
+            def select(self, m):
+                return "OK", [b"3"]
+            def search(self, ch, q):
+                return "OK", [b"1 2 3"]
+            def fetch(self, num, spec):
+                fetch_calls.append((num, spec))
+                meta, hdr, full = msgs[num]
+                if "BODY.PEEK[HEADER.FIELDS" in spec:
+                    return "OK", [(meta, hdr)]
+                return "OK", [(b"FULL", full)]
+            def logout(self):
+                return "BYE", [b""]
+
+        saved_skips = set(monitor._GMAIL_SESSION_SKIPPED_IDS)
+        monitor._GMAIL_SESSION_SKIPPED_IDS.clear()
+        try:
+            with patch("imaplib.IMAP4_SSL", _FakeIMAP):
+                cfg = {"GMAIL_APP_PASSWORD": "dummy-app-password", "GMAIL_ADDRESS": "test@gmail.com"}
+                pf = [{"ticker": "ARWR", "company_clean": "Arrowhead", "keywords": ["ARWR", "Arrowhead"]}]
+                evs1 = monitor.fetch_gmail_imap_events(cfg, pf, set(), max_age_hours=24, max_seconds=15)
+                self.assertEqual(evs1, [])
+                body_fetches_1 = [c for c in fetch_calls if c[1] == "(BODY.PEEK[])"]
+                # Only msg 3 (fresh, small) should have BODY.PEEK[] fetched on pass 1
+                self.assertEqual([c[0] for c in body_fetches_1], [b"3"])
+
+                # Pass 2: msg 3 must now be served from _GMAIL_SESSION_SKIPPED_IDS with zero BODY.PEEK[] calls
+                fetch_calls.clear()
+                evs2 = monitor.fetch_gmail_imap_events(cfg, pf, set(), max_age_hours=24, max_seconds=15)
+                self.assertEqual(evs2, [])
+                self.assertEqual([c for c in fetch_calls if c[1] == "(BODY.PEEK[])"], [])
+        finally:
+            monitor._GMAIL_SESSION_SKIPPED_IDS.clear()
+            monitor._GMAIL_SESSION_SKIPPED_IDS.update(saved_skips)
+
+    def test_macro_holiday_quote_and_nextweek_404_silent(self):
+        # Holiday: et_today = 2026-12-25, last closed bars are 2026-12-23 (155.0) and 2026-12-24 (157.14)
+        ts_23 = int(datetime.datetime(2026, 12, 23, 21, 0, tzinfo=datetime.timezone.utc).timestamp())
+        ts_24 = int(datetime.datetime(2026, 12, 24, 18, 0, tzinfo=datetime.timezone.utc).timestamp())
+        holiday_res = {
+            "meta": {"regularMarketPrice": 157.14, "regularMarketTime": ts_24},
+            "timestamp": [ts_23, ts_24],
+            "indicators": {"quote": [{"close": [155.0, 157.14]}]},
+        }
+        q_hol = macro_sentinel._compute_quote_from_chart_data("XBI", holiday_res, et_today="2026-12-25")
+        self.assertAlmostEqual(q_hol["prevClose"], 155.0)
+        self.assertGreater(q_hol["chgPct"], 1.0)
+
+        # Normal trading day: et_today = 2026-12-28, live quote on 12-28 compares against 12-24 close
+        ts_28 = int(datetime.datetime(2026, 12, 28, 16, 0, tzinfo=datetime.timezone.utc).timestamp())
+        open_res = {
+            "meta": {"regularMarketPrice": 160.0, "regularMarketTime": ts_28},
+            "timestamp": [ts_23, ts_24, ts_28],
+            "indicators": {"quote": [{"close": [155.0, 157.14, 160.0]}]},
+        }
+        q_open = macro_sentinel._compute_quote_from_chart_data("XBI", open_res, et_today="2026-12-28")
+        self.assertAlmostEqual(q_open["prevClose"], 157.14)
+        self.assertGreater(q_open["chgPct"], 1.5)
+
+        # nextweek.json 404 must be silently ignored without crashing or spamming warnings
+        def fake_urlopen(req, timeout=10):
+            if "nextweek" in req.full_url:
+                raise urllib.error.HTTPError(req.full_url, 404, "Not Found", {}, io.BytesIO(b""))
+            return _FakeHTTPResp([
+                {
+                    "country": "USD",
+                    "impact": "High",
+                    "title": "FOMC Statement",
+                    "date": "2026-12-30T19:00:00Z",
+                    "forecast": "",
+                    "previous": "4.50%",
+                }
+            ])
+
+        with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            events = macro_sentinel.fetch_us_macro_calendar(force=True)
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0]["title"], "FOMC Statement")
+
+
 if __name__ == "__main__":
     unittest.main()
