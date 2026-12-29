@@ -1053,27 +1053,70 @@ def finalize_transcript_to_vault_and_desk(
         except Exception as we:
             print(f"[WARN] Webcast proposal extraction fallback to source card: {we}")
         if has_ticker:
+            timeline_notes = []
+            try:
+                timeline_notes = desk_bridge.sync_official_catalyst_timelines_from_text(
+                    tk=ticker,
+                    source_title=conf_title or base_name,
+                    source_date=event_date or bj_time[:10],
+                    source_text=transcript_text,
+                    source_url=dual_pdf_link,
+                    api_keys=api_keys,
+                    call_gemini_fn=vault_sync.call_gemini_with_rotation,
+                )
+            except Exception as te:
+                print(f"[WARN] Webcast timeline sync skipped for {ticker}: {te}")
+            applied_items, remaining_items, applied_notes = desk_bridge.apply_tier_a_objective_items(
+                ticker,
+                items,
+                is_official_source=True,
+                source_label=f"官方文字实录 · {conf_title or base_name}",
+                doc_url=dual_pdf_link,
+            )
+            all_auto_notes = list(timeline_notes) + list(applied_notes)
             desk_bridge.complete_ticker_session(
                 ticker, conf_title or base_name, event_date, dual_pdf_link
             )
-            extra_payload = {
-                "items": items,
-                "source": f"Webcast 语音自动转译 · {conf_title or base_name}",
-                "ses": {
-                    "conf": conf_title or base_name,
-                    "date": event_date,
-                    "src": "Webcast 双语对照全文",
-                    "surl": dual_pdf_link,
-                },
-            }
-            if prop_summary:
-                extra_payload["summary"] = prop_summary[:1500]
-            _update_job_status(
-                job_doc,
-                "pending",
-                f"已完成语音转写与左英右中全文精译（{len(transcript_text)} 字符），已提取催化剂、官方口径与预期洞见，请核对写入。",
-                extra=extra_payload,
-            )
+            now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+            if remaining_items:
+                prefix = f"✅ 已自动落库 {len(applied_items) + len(timeline_notes)} 项客观事实；以下 {len(remaining_items)} 项待审核：\n" if (applied_items or timeline_notes) else ""
+                extra_payload = {
+                    "items": remaining_items,
+                    "source": f"Webcast 语音自动转译 · {conf_title or base_name}",
+                    "ses": {
+                        "conf": conf_title or base_name,
+                        "date": event_date,
+                        "src": "Webcast 双语对照全文",
+                        "surl": dual_pdf_link,
+                    },
+                }
+                if prop_summary or prefix:
+                    extra_payload["summary"] = (prefix + str(prop_summary or ""))[:1500]
+                _update_job_status(
+                    job_doc,
+                    "pending",
+                    f"已完成双语精译（{len(transcript_text)} 字符），已自动同步 {len(applied_items) + len(timeline_notes)} 项客观事实，剩余 {len(remaining_items)} 项主观判断待核对。",
+                    extra=extra_payload,
+                )
+            else:
+                extra_payload = {
+                    "items": applied_items,
+                    "doneAt": now_iso,
+                    "source": f"Webcast 语音自动转译 · {conf_title or base_name}",
+                    "ses": {
+                        "conf": conf_title or base_name,
+                        "date": event_date,
+                        "src": "Webcast 双语对照全文",
+                        "surl": dual_pdf_link,
+                    },
+                    "summary": (f"✅ 已全自动落库：{ '；'.join(all_auto_notes) }\n" + str(prop_summary or ""))[:1500],
+                }
+                _update_job_status(
+                    job_doc,
+                    "applied",
+                    f"已完成双语精译（{len(transcript_text)} 字符），全部客观事实已自动同步至研究台。",
+                    extra=extra_payload,
+                )
         else:
             desk_bridge.notify_competitor_webcast(
                 ticker, stock.get("company", ticker), conf_title or base_name, summary, dual_pdf_link

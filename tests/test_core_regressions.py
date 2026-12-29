@@ -863,5 +863,213 @@ class TestCloudAuditFixes(unittest.TestCase):
             mock_pw.assert_not_called()
 
 
+class TestTierAAutoApply(unittest.TestCase):
+    def test_tier_a_auto_applies_official_catalyst_update_appends_timenote_and_keeps_subjective_pending(self):
+        fake_doc = {
+            "catalysts": [
+                {
+                    "title": "ABS-201 完整 PoC（26周，脱发）",
+                    "short": "ABS-201 26周",
+                    "date": "2027-01-31",
+                    "label": "2027 年初",
+                    "status": "待发生",
+                    "confirmed": "no",
+                    "timeNote": "公司 9/16 MS 大会：early '27",
+                }
+            ],
+            "sources": [],
+            "expect": {"views": []},
+            "finance": {"quarters": []},
+            "alerts": [],
+        }
+        items = [
+            {
+                "action": "update",
+                "target": "catalysts",
+                "index": 0,
+                "reason": "12/15 电话会管理层更新",
+                "fields": {"date": "2027 Q2", "timeNote": "12/15 电话会：更新为 Q2 2027"},
+            },
+            {
+                "action": "add",
+                "target": "sources",
+                "fields": {"title": "2026-12-15 ABSI Study Result", "url": "https://drive.google.com/absi1"},
+            },
+            {
+                "action": "add",
+                "target": "expect.views",
+                "fields": {
+                    "cat": "ABS-201 完整 PoC（26周，脱发）",
+                    "side": "公司",
+                    "src": "12/15 电话会",
+                    "date": "2026-12-15",
+                    "eff": "预计 2027 Q2 公布 26 周完整 PoC 照片与指标",
+                },
+            },
+            {
+                "action": "add",
+                "target": "banks",
+                "fields": {"firm": "TD Cowen", "rating": "Buy", "ptNew": 20},
+            },
+            {
+                "action": "add",
+                "target": "expect.insights",
+                "fields": {"topic": "疗效门槛", "claim": "增长未见平台期"},
+            },
+        ]
+        captured_patches = []
+
+        def fake_patch(col, doc_id, data, timeout=8, update_mask=None, expected_update_time=None):
+            captured_patches.append((col, doc_id, data, update_mask, expected_update_time))
+            fake_doc.update(data)
+            return 200
+
+        with patch.object(desk_bridge, "is_enabled", return_value=True), \
+             patch.object(desk_bridge, "get_doc_with_meta", side_effect=lambda c, k, timeout=8: (json.loads(json.dumps(fake_doc)), "2026-12-28T00:00:00Z")), \
+             patch.object(desk_bridge, "patch_doc", side_effect=fake_patch):
+            applied, remaining, notes = desk_bridge.apply_tier_a_objective_items(
+                "ABSI", items, is_official_source=True, source_label="Webcast", doc_url="https://drive.google.com/absi1"
+            )
+            self.assertEqual(len(applied), 3)
+            self.assertEqual([x["target"] for x in remaining], ["banks", "expect.insights"])
+            self.assertEqual(len(captured_patches), 1)
+            _, doc_id, pdata, umask, exp_ut = captured_patches[0]
+            self.assertEqual(doc_id, "ABSI")
+            self.assertEqual(exp_ut, "2026-12-28T00:00:00Z")
+            self.assertIn("catalysts", umask)
+            self.assertIn("sources", umask)
+            self.assertIn("expect", umask)
+            self.assertIn("alerts", umask)
+            self.assertEqual(pdata["catalysts"][0]["date"], "2027-06-30")
+            self.assertEqual(pdata["catalysts"][0]["label"], "2027 Q2")
+            self.assertIn("9/16 MS 大会", pdata["catalysts"][0]["timeNote"])
+            self.assertIn("12/15 电话会", pdata["catalysts"][0]["timeNote"])
+
+            # Second run must be fully idempotent (no duplicate patch)
+            captured_patches.clear()
+            applied2, remaining2, notes2 = desk_bridge.apply_tier_a_objective_items(
+                "ABSI", items, is_official_source=True, source_label="Webcast", doc_url="https://drive.google.com/absi1"
+            )
+            self.assertEqual(len(applied2), 3)
+            self.assertEqual(len(remaining2), 2)
+            self.assertEqual(len(captured_patches), 0)
+
+    def test_tier_a_protects_user_locked_catalyst_and_blocks_sellside_catalyst_overwrite(self):
+        fake_doc = {
+            "catalysts": [
+                {"title": "★ 核心催化剂", "date": "2027-01-31", "label": "2027 年初", "status": "待发生"},
+                {"title": "普通催化剂", "date": "2027-01-31", "label": "2027 年初", "status": "待发生", "by": "本人"},
+                {"title": "可更新催化剂", "date": "2027-01-31", "label": "2027 年初", "status": "待发生"},
+            ],
+            "sources": [], "expect": {"views": []}, "finance": {"quarters": []}, "alerts": [],
+        }
+        upd_locked = [
+            {"action": "update", "target": "catalysts", "index": 0, "fields": {"date": "2027-06-30", "label": "2027 Q2"}},
+            {"action": "update", "target": "catalysts", "index": 1, "fields": {"date": "2027-06-30", "label": "2027 Q2"}},
+        ]
+        upd_open = [
+            {"action": "update", "target": "catalysts", "index": 2, "fields": {"date": "2027-06-30", "label": "2027 Q2"}},
+        ]
+        with patch.object(desk_bridge, "is_enabled", return_value=True), \
+             patch.object(desk_bridge, "get_doc_with_meta", return_value=(fake_doc, "t1")), \
+             patch.object(desk_bridge, "patch_doc") as mock_patch:
+            # Official cannot touch ★ or by='本人'
+            applied, remaining, _ = desk_bridge.apply_tier_a_objective_items("ABSI", upd_locked, is_official_source=True)
+            self.assertEqual(applied, [])
+            self.assertEqual(len(remaining), 2)
+            mock_patch.assert_not_called()
+
+            # Sell-side (non-official) cannot auto-update even unlocked catalyst
+            applied2, remaining2, _ = desk_bridge.apply_tier_a_objective_items("ABSI", upd_open, is_official_source=False)
+            self.assertEqual(applied2, [])
+            self.assertEqual(len(remaining2), 1)
+            mock_patch.assert_not_called()
+
+    def test_tier_a_sec_quarter_auto_apply_only_for_sec_sources(self):
+        fake_doc = {
+            "catalysts": [], "sources": [], "expect": {"views": []},
+            "finance": {"quarters": [{"period": "2026Q2", "cash": 100}]},
+            "alerts": [],
+        }
+        q_item = {
+            "action": "add",
+            "target": "finance.quarters",
+            "fields": {"period": "2026Q3", "end": "2026-09-30", "cash": 120, "rd": 15, "src": "10-Q"},
+        }
+        with patch.object(desk_bridge, "is_enabled", return_value=True), \
+             patch.object(desk_bridge, "get_doc_with_meta", side_effect=lambda c, k, timeout=8: (json.loads(json.dumps(fake_doc)), "t1")), \
+             patch.object(desk_bridge, "patch_doc") as mock_patch:
+            # Sell-side must NOT auto-apply finance.quarters
+            ap_ss, rem_ss, _ = desk_bridge.apply_tier_a_objective_items(
+                "ABSI", [q_item], is_official_source=False, source_label="TD Cowen 研报"
+            )
+            self.assertEqual(ap_ss, [])
+            self.assertEqual(len(rem_ss), 1)
+            mock_patch.assert_not_called()
+
+            # SEC official source MUST auto-apply new quarter
+            ap_sec, rem_sec, _ = desk_bridge.apply_tier_a_objective_items(
+                "ABSI", [q_item], is_official_source=True, source_label="SEC EDGAR 10-Q"
+            )
+            self.assertEqual(len(ap_sec), 1)
+            self.assertEqual(rem_sec, [])
+            mock_patch.assert_called_once()
+
+    def test_sync_official_catalyst_timelines_from_text_updates_absi_to_q2_2027(self):
+        fake_doc = {
+            "catalysts": [
+                {
+                    "title": "ABS-201 完整 PoC（26周，脱发）",
+                    "short": "ABS-201 26周",
+                    "date": "2027-01-31",
+                    "label": "2027 年初",
+                    "status": "待发生",
+                    "confirmed": "no",
+                    "timeNote": "公司 9/16 MS 大会：early '27",
+                }
+            ],
+            "sources": [], "expect": {"views": []}, "finance": {"quarters": []}, "alerts": [],
+        }
+        llm_resp = json.dumps({
+            "updates": [
+                {
+                    "index": 0,
+                    "confidence": "high",
+                    "date": "2027-06-30",
+                    "label": "2027 Q2",
+                    "confirmed": "no",
+                    "timeNote": "[2026-12-15 Study result] 管理层明确更新为 Q2 2027",
+                    "quote": "In the second quarter of 2027, we expect to release the full 26-week proof of concept data.",
+                }
+            ]
+        })
+        saved = {}
+
+        def fake_patch(col, doc_id, data, timeout=8, update_mask=None, expected_update_time=None):
+            saved.update(data)
+            return 200
+
+        with patch.object(desk_bridge, "is_enabled", return_value=True), \
+             patch.object(desk_bridge, "get_doc", return_value=fake_doc), \
+             patch.object(desk_bridge, "get_doc_with_meta", return_value=(json.loads(json.dumps(fake_doc)), "t1")), \
+             patch.object(desk_bridge, "patch_doc", side_effect=fake_patch), \
+             patch.object(desk_bridge, "_call_analyst_gemini", return_value=(llm_resp, "mock")):
+            notes = desk_bridge.sync_official_catalyst_timelines_from_text(
+                "ABSI",
+                "Study result",
+                "2026-12-15",
+                "In the second quarter of 2027, we expect to release the full 26-week proof of concept data from the HEADLINE trial.",
+                "https://stockanalysis.com/stocks/absi/transcripts/837382-study-result/",
+                ["k1"],
+                lambda *a, **kw: (llm_resp, "mock"),
+            )
+            self.assertEqual(len(notes), 1)
+            self.assertEqual(saved["catalysts"][0]["date"], "2027-06-30")
+            self.assertEqual(saved["catalysts"][0]["label"], "2027 Q2")
+            self.assertIn("9/16 MS 大会", saved["catalysts"][0]["timeNote"])
+            self.assertIn("2026-12-15 Study result", saved["catalysts"][0]["timeNote"])
+            self.assertTrue(any("[已自动同步研究台]" in a["title"] for a in saved["alerts"]))
+
+
 if __name__ == "__main__":
     unittest.main()

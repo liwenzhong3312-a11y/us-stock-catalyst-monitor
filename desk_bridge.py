@@ -922,6 +922,39 @@ def _sanitize_read_fields(f):
     return out
 
 
+def _normalize_catalyst_date_str(raw_dt):
+    """将 2027 Q2 / 2027-Q2 / 2027 H1 / 2027-06 / Q2 2027 等转为 (YYYY-MM-DD, label_hint)。"""
+    s = str(raw_dt or "").strip()
+    if not s:
+        return "", ""
+    if re.match(r"^\d{4}-\d{2}-\d{2}$", s):
+        return s, ""
+    m_ym = re.match(r"^(\d{4})-(\d{2})$", s)
+    m_q1 = re.match(r"^(\d{4})[\s\-_]*Q([1-4])$", s, re.I)
+    m_q2 = re.match(r"^Q([1-4])[\s\-_]*(\d{4})$", s, re.I)
+    m_h1 = re.match(r"^(\d{4})[\s\-_]*H([12])$", s, re.I)
+    m_h2 = re.match(r"^H([12])[\s\-_]*(\d{4})$", s, re.I)
+    if m_ym:
+        yr, mo = int(m_ym.group(1)), int(m_ym.group(2))
+        last_day = 28 if mo == 2 else (30 if mo in (4, 6, 9, 11) else 31)
+        return f"{yr:04d}-{mo:02d}-{last_day:02d}", s
+    if m_q1:
+        yr, q = int(m_q1.group(1)), int(m_q1.group(2))
+        q_end = {1: "03-31", 2: "06-30", 3: "09-30", 4: "12-31"}[q]
+        return f"{yr:04d}-{q_end}", f"{yr} Q{q}"
+    if m_q2:
+        q, yr = int(m_q2.group(1)), int(m_q2.group(2))
+        q_end = {1: "03-31", 2: "06-30", 3: "09-30", 4: "12-31"}[q]
+        return f"{yr:04d}-{q_end}", f"{yr} Q{q}"
+    if m_h1:
+        yr, h = int(m_h1.group(1)), int(m_h1.group(2))
+        return f"{yr:04d}-06-30" if h == 1 else f"{yr:04d}-12-31", f"{yr} H{h}"
+    if m_h2:
+        h, yr = int(m_h2.group(1)), int(m_h2.group(2))
+        return f"{yr:04d}-06-30" if h == 1 else f"{yr:04d}-12-31", f"{yr} H{h}"
+    return "", s
+
+
 def _sanitize_catalyst_update_fields(f):
     allowed = {"status", "outcome", "grade", "date", "label", "timeNote", "confirmed", "atUtc", "timePlan", "metrics", "short"}
     out = {}
@@ -931,6 +964,18 @@ def _sanitize_catalyst_update_fields(f):
         if v == "" and k not in ("atUtc",):
             continue
         out[k] = v
+    if out.get("date"):
+        norm_dt, lbl_hint = _normalize_catalyst_date_str(out["date"])
+        if norm_dt:
+            out["date"] = norm_dt
+            if lbl_hint and not out.get("label"):
+                out["label"] = lbl_hint
+        else:
+            if lbl_hint and not out.get("label"):
+                out["label"] = lbl_hint
+            out.pop("date", None)
+    if out.get("confirmed") is not None and out.get("confirmed") not in ("yes", "no"):
+        out["confirmed"] = "yes" if str(out["confirmed"]).lower() in ("true", "1", "是", "确定") else "no"
     st = str(out.get("status") or "").strip()
     if st:
         if st in ("待发生", "已发生", "推迟", "取消"):
@@ -1747,7 +1792,7 @@ def _create_event_proposal(tk, t_doc, ev, facts, deep_text, call_gemini_fn, api_
 ⚠️ 铁律：
 1. 严格保留数字、剂量、时间点、样本量、对照组、金额、股数、价格与括号出处（如 `（公司公告 {mm_dd}）`），绝不编造！
 2. 每条 item 的 `target` 只能取单个合法模块名之一：`"warn"`、`"insiders"`、`"expect.insights"`、`"catalysts"`、`"expect.reads"`、`"bench"`，**严禁使用 `|` 拼接多个模块**！
-   - 风险预警写 `target="warn"`；内部人 Form 4 写 `target="insiders"`；重要洞见写 `target="expect.insights"`（必填 `topic/claim/evidence/sowhat`）；全新独立催化剂（现有名称：{json.dumps(cat_titles[:6], ensure_ascii=False)}，勿重复新建同名项）写 `action="add", target="catalysts"`（若含具体钟点，同步换算 UTC 填入 `fields.atUtc` 与 `fields.timePlan`）。{closure_guide}
+   - 风险预警写 `target="warn"`；内部人 Form 4 写 `target="insiders"`；重要洞见写 `target="expect.insights"`（必填 `topic/claim/evidence/sowhat`）；全新独立催化剂（现有名称：{json.dumps(cat_titles[:6], ensure_ascii=False)}，勿重复新建同名项）写 `action="add", target="catalysts"`（若含具体钟点，同步换算 UTC 填入 `fields.atUtc` 与 `fields.timePlan`）；若本次官方公告更新/收窄/推迟了下方既有未发生催化剂的预期时间窗口，**必须**输出 `action="update", target="catalysts", index=<序号>` 并更新 `date`（`YYYY-MM-DD`，季度按季末如 Q2→`06-30`）、`label`（如 `2027 Q2`）、`confirmed`（`"yes"` 或 `"no"`）、`timeNote`（含日期与来源的最新口径）。{closure_guide}
 4. 返回格式：{{"items":[{{"action":"update","target":"catalysts","index":0,"reason":"一句话依据","fields":{{...}}}}]}}。若无实质条目返回 {{"items":[]}}。
 
 【来源】：{ev.get('source','')} | 日期：{ev_date} | 链接：{url}
@@ -1770,20 +1815,409 @@ def _create_event_proposal(tk, t_doc, ev, facts, deep_text, call_gemini_fn, api_
     if not items:
         return
     try:
+        is_off = bool(ev.get("is_official"))
+        applied_items, remaining_items, applied_notes = ([], items, [])
+        if is_off:
+            applied_items, remaining_items, applied_notes = apply_tier_a_objective_items(
+                tk,
+                items,
+                is_official_source=True,
+                source_label=str(ev.get("source") or ""),
+                doc_url=url,
+                timeout=timeout,
+            )
         prop_id = "mon_" + tk.lower() + "_" + hashlib.sha1(f"{ev.get('id','')}_{url}".encode("utf-8")).hexdigest()[:12]
-        prop_doc = {
-            "id": prop_id,
-            "sym": tk,
-            "status": "pending",
-            "source": f"哨兵实时捕获 · {ev.get('source','')}",
-            "note": f"自动提取自 {facts.get('title_cn','')[:50]}",
-            "createdAt": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-            "items": items[:12],
-        }
+        now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        if remaining_items:
+            note_prefix = f"已自动同步 {len(applied_items)} 项客观事实；" if applied_items else ""
+            prop_doc = {
+                "id": prop_id,
+                "sym": tk,
+                "status": "pending",
+                "source": f"哨兵实时捕获 · {ev.get('source','')}",
+                "note": f"{note_prefix}自动提取自 {facts.get('title_cn','')[:50]}",
+                "createdAt": now_iso,
+                "items": remaining_items[:12],
+            }
+        else:
+            prop_doc = {
+                "id": prop_id,
+                "sym": tk,
+                "status": "applied",
+                "source": f"哨兵实时捕获 · {ev.get('source','')}",
+                "note": f"已全自动同步 {len(applied_items)} 项客观事实至研究台：{ '；'.join(applied_notes)[:180] }",
+                "createdAt": now_iso,
+                "doneAt": now_iso,
+                "items": applied_items[:12],
+            }
         patch_doc("proposals", prop_id, prop_doc, timeout=timeout)
         _supersede_hollow_ir_proposals(tk, prop_id, ev, facts, timeout=timeout)
     except Exception as we:
         print(f"[WARN] Event proposal Firestore write failed for {tk}: {we}")
+
+
+def _is_sec_official_source(source_label, fields_src=""):
+    blob = f"{source_label} {fields_src}".upper()
+    return any(k in blob for k in ("10-Q", "10-K", "8-K", "SEC"))
+
+
+def apply_tier_a_objective_items(
+    tk,
+    items,
+    is_official_source=False,
+    source_label="",
+    doc_url="",
+    timeout=8,
+):
+    """
+    档位 A 安全自动落库引擎：
+    - 自动直接写入研究台（严格保护 by='本人' 或标题含 '★'，使用 updateMask + 乐观锁）：
+      1) 官方来源对已有 catalysts 的 update（时间表/状态/结论，无损追加 timeNote）；
+      2) sources 的 add（去重）；
+      3) expect.views 的 add（时间轴追加，精确去重）；
+      4) SEC 官方来源（10-Q/10-K/8-K/SEC）且尚不存在的 finance.quarters 的 add。
+    - 其余所有主观/高风险模块一律留在 remaining_items 待人工审核。
+    返回 (applied_items, remaining_items, applied_notes)。
+    """
+    if not items or not is_enabled():
+        return [], list(items or []), []
+    tk_up = str(tk or "").upper().strip()
+    if not tk_up:
+        return [], list(items or []), []
+
+    for attempt in range(2):
+        t_doc, upd_time = get_doc_with_meta("tickers", tk_up, timeout=timeout)
+        if not isinstance(t_doc, dict):
+            return [], list(items), []
+
+        cats = [dict(c) for c in (t_doc.get("catalysts") or [])]
+        sources = [dict(s) for s in (t_doc.get("sources") or [])]
+        exp_obj = dict(t_doc.get("expect") or {})
+        views = [dict(v) for v in (exp_obj.get("views") or [])]
+        fin_obj = dict(t_doc.get("finance") or {})
+        quarters = [dict(q) for q in (fin_obj.get("quarters") or [])]
+
+        dirty_fields = set()
+        applied_items = []
+        remaining_items = []
+        applied_notes = []
+
+        for item in items:
+            if not isinstance(item, dict):
+                remaining_items.append(item)
+                continue
+            action = str(item.get("action") or "").strip().lower()
+            target = str(item.get("target") or "").strip()
+            fields = item.get("fields") if isinstance(item.get("fields"), dict) else {}
+
+            # 1) 官方来源更新已有催化剂（时间表/状态/实测结论，严格保护 by='本人' / '★'）
+            if target == "catalysts" and action == "update":
+                if not is_official_source:
+                    remaining_items.append(item)
+                    continue
+                idx = item.get("index")
+                if not isinstance(idx, int) or isinstance(idx, bool) or idx < 0 or idx >= len(cats):
+                    remaining_items.append(item)
+                    continue
+                cat = cats[idx]
+                if cat.get("by") == "本人" or "★" in str(cat.get("title") or ""):
+                    remaining_items.append(item)
+                    continue
+                clean_upd = _sanitize_catalyst_update_fields(fields)
+                if not clean_upd:
+                    remaining_items.append(item)
+                    continue
+                if cat.get("status") == "已发生" and not clean_upd.get("outcome"):
+                    applied_items.append(item)
+                    continue
+
+                changed = False
+                for k, v in clean_upd.items():
+                    if k == "timeNote":
+                        old_note = str(cat.get("timeNote") or "").strip()
+                        new_note = str(v).strip()
+                        if new_note and new_note not in old_note:
+                            merged = f"{old_note}；{new_note}" if old_note else new_note
+                            cat["timeNote"] = merged[:600]
+                            changed = True
+                    elif k == "atUtc" and v == "":
+                        if "atUtc" in cat:
+                            cat.pop("atUtc", None)
+                            changed = True
+                    else:
+                        if cat.get(k) != v:
+                            cat[k] = v
+                            changed = True
+                if changed:
+                    dirty_fields.add("catalysts")
+                    t_lbl = str(clean_upd.get("label") or clean_upd.get("date") or clean_upd.get("status") or "").strip()
+                    c_name = str(cat.get("short") or cat.get("title") or f"#{idx}")[:30]
+                    applied_notes.append(f"催化剂「{c_name}」更新为 {t_lbl}")
+                applied_items.append(item)
+                continue
+
+            # 2) 来源归档 sources add
+            if target == "sources" and action == "add":
+                s_title = str(fields.get("title") or "").strip()
+                s_url = str(fields.get("url") or doc_url or "").strip()
+                if not s_title and not s_url:
+                    remaining_items.append(item)
+                    continue
+                s_key = (s_url.lower(), s_title.lower())
+                exists = any(
+                    (str(x.get("url") or "").strip().lower(), str(x.get("title") or "").strip().lower()) == s_key
+                    or (s_url and str(x.get("url") or "").strip().lower() == s_url.lower())
+                    for x in sources
+                )
+                if not exists:
+                    new_src = {"title": s_title or s_url}
+                    if s_url:
+                        new_src["url"] = s_url
+                    sources.insert(0, new_src)
+                    sources = sources[:120]
+                    dirty_fields.add("sources")
+                applied_items.append(item)
+                continue
+
+            # 3) 预期管理时间轴 expect.views add
+            if target == "expect.views" and action == "add":
+                cat_v = str(fields.get("cat") or "").strip()
+                has_core = any(str(fields.get(k) or "").strip() for k in ("eff", "args", "frame"))
+                if not cat_v or not has_core:
+                    remaining_items.append(item)
+                    continue
+                v_clean = _sanitize_view_fields(
+                    fields,
+                    cat_fallback=cat_v,
+                    default_date=_today_bj(),
+                    default_src=source_label,
+                    default_url=doc_url,
+                )
+                v_key = (
+                    str(v_clean.get("cat") or "").strip().lower(),
+                    str(v_clean.get("side") or "").strip(),
+                    str(v_clean.get("src") or "").strip().lower(),
+                    str(v_clean.get("date") or "").strip(),
+                )
+                exists = any(
+                    (
+                        str(x.get("cat") or "").strip().lower(),
+                        str(x.get("side") or "").strip(),
+                        str(x.get("src") or "").strip().lower(),
+                        str(x.get("date") or "").strip(),
+                    ) == v_key
+                    for x in views
+                )
+                if not exists:
+                    views.insert(0, v_clean)
+                    dirty_fields.add("expect")
+                    applied_notes.append(f"新增预期视图「{v_clean.get('cat','')[:24]} · {v_clean.get('src','')[:18]}」")
+                applied_items.append(item)
+                continue
+
+            # 4) SEC 季报实数 finance.quarters add
+            if target == "finance.quarters" and action == "add":
+                if not (is_official_source and _is_sec_official_source(source_label, fields.get("src", ""))):
+                    remaining_items.append(item)
+                    continue
+                q_clean = _sanitize_finance_quarter_fields(fields, default_url=doc_url)
+                period_u = str(q_clean.get("period") or "").strip().upper()
+                if not period_u:
+                    remaining_items.append(item)
+                    continue
+                exists = any(str(x.get("period") or "").strip().upper() == period_u for x in quarters)
+                if not exists:
+                    quarters.insert(0, q_clean)
+                    dirty_fields.add("finance")
+                    applied_notes.append(f"新增 SEC 季度实数 {q_clean['period']}")
+                applied_items.append(item)
+                continue
+
+            # 其余所有模块留待人工审核
+            remaining_items.append(item)
+
+        if not dirty_fields:
+            return applied_items, remaining_items, applied_notes
+
+        patch_payload = {}
+        if "catalysts" in dirty_fields:
+            patch_payload["catalysts"] = cats
+        if "sources" in dirty_fields:
+            patch_payload["sources"] = sources
+        if "expect" in dirty_fields:
+            exp_obj["views"] = views
+            patch_payload["expect"] = exp_obj
+        if "finance" in dirty_fields:
+            fin_obj["quarters"] = quarters
+            patch_payload["finance"] = fin_obj
+
+        alerts = [dict(a) for a in (t_doc.get("alerts") or [])]
+        if applied_notes:
+            note_summary = "；".join(applied_notes)[:280]
+            al_title = f"[已自动同步研究台] {tk_up} · {len(applied_notes)}项客观更新"
+            if not _is_dup_item(alerts, doc_url, al_title):
+                alerts.insert(0, {
+                    "date": _today_bj(),
+                    "kind": "自动更新",
+                    "level": "中",
+                    "read": "no",
+                    "title": al_title,
+                    "detail": note_summary,
+                    "url": doc_url or "",
+                })
+                patch_payload["alerts"] = alerts[:80]
+                dirty_fields.add("alerts")
+
+        try:
+            patch_doc(
+                "tickers",
+                tk_up,
+                patch_payload,
+                timeout=timeout,
+                update_mask=sorted(dirty_fields),
+                expected_update_time=upd_time or None,
+            )
+            return applied_items, remaining_items, applied_notes
+        except urllib.error.HTTPError as he:
+            if he.code in (409, 412) and attempt == 0:
+                print(f"[INFO] Optimistic lock retry for Tier-A auto-apply on {tk_up} (HTTP {he.code})")
+                continue
+            print(f"[WARN] Tier-A auto-apply HTTP error for {tk_up}: {he}")
+            return [], list(items), []
+        except Exception as e:
+            print(f"[WARN] Tier-A auto-apply failed for {tk_up}: {e}")
+            return [], list(items), []
+
+    return [], list(items), []
+
+
+_TIMELINE_HINT_RE = re.compile(
+    r"(?i)(\b202[5-9]\b|\b203[0-5]\b|\bQ[1-4]\b|\b[1-4]Q\b|\bH[12]\b|\b[12]H\b|"
+    r"first half|second half|early\s+202|mid[\-\s]?202|late\s+202|quarter|"
+    r"week\s*\d+|\d+[\-\s]?week|month|timeline|guidance|expect(?:ed|s)?|readout|poc|proof of concept|topline|interim)"
+)
+
+
+def _select_timeline_relevant_excerpt(source_text, max_chars=16000):
+    txt = str(source_text or "").strip()
+    if len(txt) <= max_chars:
+        return txt
+    chunks = [c.strip() for c in re.split(r"\n{2,}", txt) if c.strip()]
+    picked = []
+    used = 0
+    for c in chunks:
+        if _TIMELINE_HINT_RE.search(c):
+            if used + len(c) + 2 > max_chars:
+                picked.append(c[: max(0, max_chars - used)])
+                break
+            picked.append(c)
+            used += len(c) + 2
+    if not picked:
+        return txt[:max_chars]
+    return "\n\n".join(picked)
+
+
+def sync_official_catalyst_timelines_from_text(
+    tk,
+    source_title,
+    source_date,
+    source_text,
+    source_url,
+    api_keys,
+    call_gemini_fn,
+    timeout=8,
+):
+    """
+    官方电话会/IR/Deck/SEC 文本专项高召回催化剂时间表同步器：
+    仅检查未发生、自持且未由本人锁定(by!='本人'且不含★)的既有催化剂，
+    若管理层明确给出更新后的最新时间窗口（confidence=='high'），自动走档位 A 落库并无损追加 timeNote。
+    """
+    if not is_enabled() or not source_text or not call_gemini_fn or not api_keys:
+        return []
+    tk_up = str(tk or "").upper().strip()
+    t_doc = get_doc("tickers", tk_up, timeout=timeout)
+    if not isinstance(t_doc, dict):
+        return []
+
+    pending = []
+    for idx, c in enumerate(t_doc.get("catalysts") or []):
+        if c.get("owner") == "competitor" or c.get("status") in ("已发生", "取消"):
+            continue
+        if c.get("by") == "本人" or "★" in str(c.get("title") or ""):
+            continue
+        pending.append({
+            "index": idx,
+            "title": c.get("title", ""),
+            "short": c.get("short", ""),
+            "date": c.get("date", ""),
+            "label": c.get("label", ""),
+            "timeNote": str(c.get("timeNote") or "")[:200],
+        })
+    if not pending:
+        return []
+
+    excerpt = _select_timeline_relevant_excerpt(source_text, max_chars=16000)
+    src_dt = str(source_date or _today_bj())[:10]
+    prompt = f"""你是生物医药研究台的催化剂时间表精确校准引擎。请只关注一件事：检查下方公司**官方一手材料**（{tk_up} | {source_title} | {src_dt}）中，管理层是否对既有未发生催化剂给出了**明确更新、收窄、推迟或提前的最新预期时间窗口**。
+
+【现有未发生自持催化剂（含 index）】：
+{json.dumps(pending[:14], ensure_ascii=False)}
+
+【官方材料时间相关节选】：
+{excerpt}
+
+⚠️ 严格规则：
+1. 仅当管理层明确给出了**与现有 `label` / `date` 实质不同**的最新时间窗口（如从 `early '27` / `2027 年初` 明确改为 `Q2 2027`），且高置信度确定对应同一里程碑时，才输出 `"confidence": "high"`；
+2. 维持原口径不变、未提及或模棱两可时，一律返回 `{{"updates": []}}`，**绝不编造或胡乱覆盖**；
+3. `date` 按 `YYYY-MM-DD` 填写（季度填季末：Q1=`03-31`, Q2=`06-30`, Q3=`09-30`, Q4=`12-31`；半年填 `06-30`/`12-31`；仅精确到日才设 `confirmed:"yes"`，季度/半年一律 `confirmed:"no"`）；
+4. `label` 填简洁中文/英文标签（如 `"2027 Q2"`），`timeNote` 填 `"[{src_dt} {str(source_title)[:24]}] <管理层最新时间口径及英文原话简引>"`。
+5. 只返回一个合法 JSON 对象：
+{{"updates":[{{"index":0,"confidence":"high","date":"2027-06-30","label":"2027 Q2","confirmed":"no","timeNote":"...","quote":"..."}}]}}"""
+
+    try:
+        raw, _ = _call_analyst_gemini(call_gemini_fn, api_keys, prompt, expect_json=True)
+        if not raw:
+            return []
+        parsed = _parse_json_safe(raw)
+        updates = parsed.get("updates") or []
+    except Exception as e:
+        print(f"[WARN] Official catalyst timeline sync LLM failed for {tk_up}: {e}")
+        return []
+
+    upd_items = []
+    for u in updates:
+        if not isinstance(u, dict) or u.get("confidence") != "high":
+            continue
+        idx = u.get("index")
+        if not isinstance(idx, int) or isinstance(idx, bool):
+            continue
+        fields = {
+            "date": u.get("date") or "",
+            "label": u.get("label") or "",
+            "confirmed": u.get("confirmed") or "no",
+            "timeNote": u.get("timeNote") or "",
+        }
+        if not fields["date"] and not fields["label"]:
+            continue
+        upd_items.append({
+            "action": "update",
+            "target": "catalysts",
+            "index": idx,
+            "reason": f"{source_title} ({src_dt}) 官方更新：{str(u.get('quote') or '')[:120]}",
+            "fields": fields,
+        })
+
+    if not upd_items:
+        return []
+    _, _, notes = apply_tier_a_objective_items(
+        tk_up,
+        upd_items,
+        is_official_source=True,
+        source_label=f"{source_title} ({src_dt})",
+        doc_url=source_url,
+        timeout=timeout,
+    )
+    return notes
 
 
 _BRIEF_NOISE_KEYS = {
@@ -2214,7 +2648,8 @@ def extract_desk_proposal_items(
    - **支柱 ③ 新队列、试验设计与时间表变动（`pipeline` / `catalysts` / `warn`）**：
      - **男女队列及不同适应症严禁混写**，每条标明人群（男性 / 女性 / 适应症）。新开始入组的队列（如女性 PHL 开放标签队列与剂量 `300mg / 1200mg`、预期数据时间窗）必须精准提取！
      - **先比对 `catalysts`**：已有催化剂绝不重复新建；仅披露了全新未收录里程碑时才 `add`。
-     - **凡时间表推迟、入组变慢或与公司/机构既往口径矛盾**，必须写 `warn`（填 `before` / `after` / `detail`）。
+     - **官方时间表更新必出 `update`**：当公司官方在本次电话会/公告/财报中更新、收窄、推迟或明确了既有未发生催化剂的预期时间窗口（如从 `early '27` 更新为 `2027 Q2`），**必须**输出一条 `{{"action": "update", "target": "catalysts", "index": i, "reason": "管理层更新催化剂时间表（附原话出处）", "fields": {{"date": "YYYY-MM-DD", "label": "如 2027 Q2", "confirmed": "no", "timeNote": "本次最新官方口径（含日期与会议名）"}}}}`（季度按季末如 Q2→`06-30` 且 `confirmed:"no"`；明确具体日期才 `confirmed:"yes"`）。
+     - **凡时间表推迟、入组变慢或与公司/机构既往口径矛盾**，必须同时写 `warn`（填 `before` / `after` / `detail`）。
    - **支柱 ④ 财务跑道与季度修正（`finance.quarters` / `banks.assumptions`）**：
      - 严禁用研报覆盖 SEC 10-Q/10-K 已核定的 `finance` 主表字段；若现有 `finance.quarters` 已存在该季度且 `src` 来自 SEC `10-Q` / `10-K` / `8-K`，**严禁再用卖方研报提议 `update` 该季度（哪怕仅追加来源也不允许）**；卖方模型 EPS/OpEx 调整写进 `banks.assumptions`。仅当该季度尚未收录且文献完整披露实际财报数字时，才新建 `finance.quarters`（`period`, `end`, `cash`, `opcf`, `rd`, `sga`, `netLoss`, `revenue`, `src`, `url`）。
    - **支柱 ⑤ 竞品对比、机制验证与商业化洞见（`compLog` / `competitors` / `market.*` / `expect.insights`）**：
@@ -2412,7 +2847,25 @@ def sync_vault_doc_to_desk(
         print(f"[INFO] Deferring vault proposal extraction for {tk} ({fname}) to next self-heal pass.")
         return False
 
-    # 2. 按 V2 三步买方流水线拆解待审核提案
+    # 2. 按 V2 三步买方流水线拆解 + 档位 A 客观事实全自动落库
+    is_official = "内部" in str(role_label or "")
+    doc_url = pdf_link or raw_link or ""
+    timeline_notes = []
+    if is_official and (not deadline or deadline - time.time() >= 75):
+        try:
+            timeline_notes = sync_official_catalyst_timelines_from_text(
+                tk=tk,
+                source_title=fname,
+                source_date=bj_today,
+                source_text=bilingual_md or summary,
+                source_url=doc_url,
+                api_keys=api_keys,
+                call_gemini_fn=call_gemini_fn,
+                timeout=timeout,
+            )
+        except Exception as te:
+            print(f"[WARN] Vault timeline sync skipped for {tk} ({fname}): {te}")
+
     try:
         items, prop_summary = extract_desk_proposal_items(
             tk=tk,
@@ -2428,22 +2881,46 @@ def sync_vault_doc_to_desk(
             bj_today=bj_today,
             deadline=deadline,
         )
-        if not items:
+        if not items and not timeline_notes:
             return False
+        applied_items, remaining_items, applied_notes = apply_tier_a_objective_items(
+            tk,
+            items or [],
+            is_official_source=is_official,
+            source_label=f"云盘 {role_label} · {fname}",
+            doc_url=doc_url,
+            timeout=timeout,
+        )
+        all_notes = list(timeline_notes) + list(applied_notes)
         prop_id = existing_prop_id or (
             "vault_" + tk.lower() + "_" + hashlib.sha1(f"{fname}_{pdf_link}".encode("utf-8")).hexdigest()[:12]
         )
-        prop_doc = {
-            "id": prop_id,
-            "sym": tk,
-            "status": "pending",
-            "source": f"Google Drive 投研库 · {role_label}",
-            "note": f"自动解析自《{fname}》（附双语对照 PDF）",
-            "createdAt": preserve_created_at or datetime.datetime.now(datetime.timezone.utc).isoformat(),
-            "items": items[:25],
-        }
-        if prop_summary:
-            prop_doc["summary"] = prop_summary[:1500]
+        now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        if remaining_items:
+            prefix = f"✅ 已自动落库 {len(applied_items) + len(timeline_notes)} 项客观事实；以下 {len(remaining_items)} 项待审核：\n" if (applied_items or timeline_notes) else ""
+            prop_doc = {
+                "id": prop_id,
+                "sym": tk,
+                "status": "pending",
+                "source": f"Google Drive 投研库 · {role_label}",
+                "note": f"自动解析自《{fname}》（附双语对照 PDF）",
+                "createdAt": preserve_created_at or now_iso,
+                "items": remaining_items[:25],
+            }
+            if prop_summary or prefix:
+                prop_doc["summary"] = (prefix + str(prop_summary or ""))[:1500]
+        else:
+            prop_doc = {
+                "id": prop_id,
+                "sym": tk,
+                "status": "applied",
+                "source": f"Google Drive 投研库 · {role_label}",
+                "note": f"已全自动同步客观事实（{fname}）",
+                "createdAt": preserve_created_at or now_iso,
+                "doneAt": now_iso,
+                "items": applied_items[:25],
+            }
+            prop_doc["summary"] = (f"✅ 已全自动落库：{ '；'.join(all_notes) }\n" + str(prop_summary or ""))[:1500]
         patch_doc("proposals", prop_id, prop_doc, timeout=timeout)
         return True
     except Exception as ve:
