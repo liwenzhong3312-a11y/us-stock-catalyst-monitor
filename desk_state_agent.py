@@ -27,6 +27,31 @@ import gemini_client
 import stockanalysis_transcripts
 import vault_sync
 
+AGENT_VERSION = "v2"
+
+_ROUTINE_CONF_RE = re.compile(
+    r"(?i)(j\.?\s*p\.?\s*morgan|\bjpm\b|jefferies|evercore|healthconx|citi\b|ubs\b|"
+    r"stifel|piper\s*sandler|cowen|leerink|guggenheim|morgan\s*stanley|goldman\s*sachs|"
+    r"bofa|barclays|cantor|truist|needham|oppenheimer|wells\s*fargo|fireside\s*chat|"
+    r"healthcare\s*conference|investor\s*(?:conference|day)|biopharma\s*conference|炉边谈话|投行大会)"
+)
+_SUBSTANTIVE_EVENT_RE = re.compile(
+    r"(?i)(readout|topline|interim|poc|proof\s*of\s*concept|phase\s*[123i]+|pdufa|fda|ema|"
+    r"bla\b|nda\b|snda\b|approval|data\b|earnings|10-[qk]|财报|读出|数据|获批|审评|顶线|中期|入组)"
+)
+
+
+def is_routine_conference_catalyst(cat):
+    """判定是否为常规投行大会/炉边谈话（无实质读出/监管/财报关键字），避免抢占顶部核心倒计时。"""
+    if not isinstance(cat, dict):
+        return False
+    tit = str(cat.get("title") or "").strip()
+    if not tit:
+        return False
+    if _SUBSTANTIVE_EVENT_RE.search(tit):
+        return False
+    return bool(_ROUTINE_CONF_RE.search(tit))
+
 
 def _parse_iso_utc(ts_str):
     s = str(ts_str or "").strip()
@@ -94,21 +119,25 @@ def diagnose_ticker_state(
     last_ok_dt = _parse_iso_utc(state_rec.get("lastSuccessAt"))
     never_succeeded = (last_ok_dt is None)
     retry_needed = (state_rec.get("lastStatus") == "retry_needed")
-    is_stale = (
-        never_succeeded
-        or retry_needed
-        or ((now_utc - last_ok_dt).total_seconds() >= float(interval_hours) * 3600.0)
+    ver_mismatch = (str(state_rec.get("agentVersion") or "") != AGENT_VERSION)
+    in_cooldown = (
+        (last_ok_dt is not None)
+        and (not retry_needed)
+        and (not ver_mismatch)
+        and ((now_utc - last_ok_dt).total_seconds() < float(interval_hours) * 3600.0)
     )
 
-    needs_reconcile = bool(
-        missing_next_catalyst or overdue_self or pending_prop_ids or is_stale
-    )
+    # 冷却期内除非顶部完全空白，否则绝不反复重跑（彻底杜绝因残留主观待审或暂无法收口节点引发的死循环）
+    if in_cooldown:
+        needs_reconcile = bool(missing_next_catalyst)
+    else:
+        needs_reconcile = True
 
     if missing_next_catalyst:
         priority = 0
     elif overdue_self:
         priority = 1
-    elif never_succeeded or retry_needed:
+    elif never_succeeded or retry_needed or ver_mismatch:
         priority = 2
     else:
         priority = 3
@@ -149,9 +178,9 @@ def gather_official_evidence_bundle(
     stock,
     vault_knowledge=None,
     today_str=None,
-    max_chars=22000,
+    max_chars=14000,
 ):
-    """汇总 4 路官方一手客观证据（单路失败绝不影响其余 3 路）。"""
+    """汇总 4 路官方一手客观证据（严格按最新日期倒序，单路失败绝不影响其余 3 路）。"""
     tk_up = str(tk or "").upper().strip()
     t_doc = t_doc if isinstance(t_doc, dict) else {}
     stock = stock if isinstance(stock, dict) else {}
@@ -164,7 +193,7 @@ def gather_official_evidence_bundle(
     primary_url = ""
     source_count = 0
 
-    # 1. StockAnalysis 近 90 天官方会议实录（最多最新 2 篇，优先临床读出/财报/大会）
+    # 1. StockAnalysis 近 90 天官方会议实录（严格按 eventDate 倒序取最新 2 篇，防旧季报倒推新口径）
     try:
         min_dt = (now_utc - datetime.timedelta(days=90)).strftime("%Y-%m-%d")
         sa_items = stockanalysis_transcripts.fetch_transcript_list(tk_up, timeout=10)
@@ -172,19 +201,8 @@ def gather_official_evidence_bundle(
             it for it in (sa_items or [])
             if str(it.get("eventDate") or "")[:10] >= min_dt and it.get("detailSlug")
         ]
-        recent_sa.sort(
-            key=lambda it: (
-                0 if re.search(r"(?i)(study|result|q[1-4]|fy|earnings)", str(it.get("detailSlug") or "")) else 1,
-                str(it.get("eventDate") or ""),
-            ),
-            reverse=False,
-        )
-        # 优先选重点场次中日期最新的前 2 篇
-        priority_sa = [it for it in recent_sa if re.search(r"(?i)(study|result|q[1-4]|fy|earnings)", str(it.get("detailSlug") or ""))]
-        other_sa = [it for it in recent_sa if it not in priority_sa]
-        priority_sa.sort(key=lambda x: str(x.get("eventDate") or ""), reverse=True)
-        other_sa.sort(key=lambda x: str(x.get("eventDate") or ""), reverse=True)
-        picked_sa = (priority_sa + other_sa)[:2]
+        recent_sa.sort(key=lambda x: str(x.get("eventDate") or ""), reverse=True)
+        picked_sa = recent_sa[:2]
 
         for it in picked_sa:
             slug = str(it.get("detailSlug") or "").strip()
@@ -196,7 +214,7 @@ def gather_official_evidence_bundle(
                 full_txt = stockanalysis_transcripts.build_verbatim_transcript_text(tq)
                 if len(full_txt) < 300:
                     continue
-                excerpt = desk_bridge._select_timeline_relevant_excerpt(full_txt, max_chars=6500)
+                excerpt = desk_bridge._select_timeline_relevant_excerpt(full_txt, max_chars=4500)
                 sections.append(f"【官方实录 | {dt_s} | {tit}】({url})\n{excerpt}")
                 evidence_sigs.append(f"SA:{slug}:{dt_s}")
                 if not primary_url:
@@ -347,8 +365,56 @@ def _is_duplicate_catalyst(new_cat, existing_cats):
     return False
 
 
+def _demote_routine_conference_catalysts(tk_up, today_str, timeout=8):
+    """自动将未发生、未锁定且误标为『关键』的常规投行大会降为『观察』，避免抢占顶部核心临床倒计时。"""
+    for attempt in range(2):
+        t_doc, upd_time = desk_bridge.get_doc_with_meta("tickers", tk_up, timeout=timeout)
+        if not isinstance(t_doc, dict):
+            return []
+        cats = [dict(c) for c in (t_doc.get("catalysts") or [])]
+        demoted = []
+        for c in cats:
+            if c.get("owner") == "competitor" or c.get("status") in ("已发生", "取消"):
+                continue
+            if _is_locked_catalyst(c):
+                continue
+            if c.get("tier") == "关键" and is_routine_conference_catalyst(c):
+                c["tier"] = "观察"
+                demoted.append(str(c.get("short") or c.get("title") or "")[:36])
+        if not demoted:
+            return []
+        alerts = [dict(a) for a in (t_doc.get("alerts") or [])]
+        alerts.insert(0, {
+            "date": today_str,
+            "kind": "自动更新",
+            "level": "低",
+            "read": "no",
+            "title": f"[智能状态管家已校准] {tk_up} · 常规投行大会降为观察级",
+            "detail": f"已将 {'；'.join(demoted)} 从「关键」调整为「观察」，避免抢占核心临床/监管倒计时。",
+            "url": "",
+        })
+        try:
+            desk_bridge.patch_doc(
+                "tickers",
+                tk_up,
+                {"catalysts": cats, "alerts": alerts[:80]},
+                timeout=timeout,
+                update_mask=["catalysts", "alerts"],
+                expected_update_time=upd_time or None,
+            )
+            return demoted
+        except urllib.error.HTTPError as he:
+            if he.code in (409, 412) and attempt == 0:
+                continue
+            return []
+        except Exception as e:
+            print(f"[WARN] DeskStateAgent demote conference failed for {tk_up}: {e}")
+            return []
+    return []
+
+
 def _apply_new_catalysts_safe(tk_up, add_items, today_str, primary_url, timeout=8):
-    """安全补建未来关键自持催化剂（强去重、乐观锁、updateMask、alerts 留痕）。"""
+    """安全补建未来关键自持催化剂（强去重、乐观锁、updateMask、alerts 留痕；常规投行大会强制降为观察级）。"""
     if not add_items:
         return []
     for attempt in range(2):
@@ -370,6 +436,8 @@ def _apply_new_catalysts_safe(tk_up, add_items, today_str, primary_url, timeout=
                 continue
             if _is_duplicate_catalyst(san, cats):
                 continue
+            if is_routine_conference_catalyst(san):
+                san["tier"] = "观察"
             san["status"] = "待发生"
             cats.append(san)
             added_notes.append(f"补全催化剂「{str(san.get('short') or san['title'])[:28]}」（{san.get('label') or cat_dt}）")
@@ -427,9 +495,20 @@ def reconcile_single_ticker(
     if not today_str:
         today_str = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=8)).strftime("%Y-%m-%d")
 
+    # 步骤 A0：先在内存检查是否存在误标为「关键」的常规投行大会，有则自动降为「观察」（零多余网络请求）
+    has_key_conf = any(
+        isinstance(c, dict)
+        and c.get("owner") != "competitor"
+        and c.get("status") not in ("已发生", "取消")
+        and not _is_locked_catalyst(c)
+        and c.get("tier") == "关键"
+        and is_routine_conference_catalyst(c)
+        for c in (t_doc.get("catalysts") or [])
+    )
+    demoted_notes = _demote_routine_conference_catalysts(tk_up, today_str, timeout=timeout) if has_key_conf else []
     # 步骤 A：先消化积压的 pending 提案客观项
     digested = _digest_pending_proposals_for_ticker(tk_up, pending_props)
-    if digested:
+    if digested or demoted_notes:
         fresh_doc, fresh_ut = desk_bridge.get_doc_with_meta("tickers", tk_up, timeout=timeout)
         if isinstance(fresh_doc, dict):
             t_doc, upd_time = fresh_doc, fresh_ut
@@ -442,35 +521,40 @@ def reconcile_single_ticker(
     )
     ev_hash = bundle["evidence_hash"]
 
-    # 0-Token 幂等短路：健康且证据指纹未变直接跳过 LLM
+    # 0-Token 幂等短路：版本一致、健康且证据指纹未变直接跳过 LLM
     if (
         not diag["missing_next_catalyst"]
-        and diag["overdue_count"] == 0
+        and str((state_rec or {}).get("agentVersion") or "") == AGENT_VERSION
         and (state_rec or {}).get("lastSuccessAt")
         and diag["last_evidence_hash"] == ev_hash
     ):
-        return {"status": "unchanged", "evidence_hash": ev_hash, "changes": []}
+        return {"status": "unchanged", "evidence_hash": ev_hash, "changes": [f"降级常规大会: {x}" for x in demoted_notes]}
 
     if not bundle["evidence_text"].strip():
-        return {"status": "no_evidence", "evidence_hash": ev_hash, "changes": []}
+        return {"status": "no_evidence", "evidence_hash": ev_hash, "changes": [f"降级常规大会: {x}" for x in demoted_notes]}
 
     if not api_keys or not call_gemini_fn:
         return {"status": "retry_needed", "error": "missing_gemini_key", "evidence_hash": ev_hash}
 
-    # 步骤 C：单次强结构化 LLM 全量对账
-    cats_list = []
-    for idx, c in enumerate(t_doc.get("catalysts") or []):
+    # 步骤 C：单次强结构化 LLM 全量对账（仅将未发生且未锁定的自持催化剂作为可改列表）
+    all_cats = t_doc.get("catalysts") or []
+    editable_cats = []
+    closed_titles = []
+    for idx, c in enumerate(all_cats):
         if not isinstance(c, dict):
             continue
-        cats_list.append({
+        if c.get("status") in ("已发生", "取消"):
+            closed_titles.append(str(c.get("short") or c.get("title") or "")[:40])
+            continue
+        if c.get("owner") == "competitor" or _is_locked_catalyst(c):
+            continue
+        editable_cats.append({
             "index": idx,
             "title": c.get("title", ""),
             "short": c.get("short", ""),
-            "owner": c.get("owner", "self"),
-            "status": c.get("status", ""),
+            "tier": c.get("tier", "关键"),
             "date": c.get("date", ""),
             "label": c.get("label", ""),
-            "locked": _is_locked_catalyst(c),
             "timeNote": str(c.get("timeNote") or "")[:180],
         })
 
@@ -480,26 +564,30 @@ def reconcile_single_ticker(
     if diag["overdue_count"] > 0:
         diag_hints.append(f"⚠️ 当前存在 {diag['overdue_count']} 条日期已过期但状态仍未收口的催化剂，请对照证据判断是否已发生并填入实测结论收口（若仅时间推迟请 update 新时间）。")
     if not diag_hints:
-        diag_hints.append("请核对现有催化剂时间窗口是否有官方最新更新（如从 early '27 更新到 2027 Q2），以及是否有遗漏的重要官方预期视图。")
+        diag_hints.append("请逐一核对下面每一条未发生核心催化剂的时间窗口是否有官方最新更新（不能只处理过期项就漏改未来节点的新时间！），以及是否有遗漏的重要官方预期视图。")
 
     prompt = f"""你是《生科标的研究台》的统一智能自动状态管家。今天日期：{today_str}。标的：{tk_up}（{(stock or {}).get('company') or (t_doc or {}).get('name') or tk_up}）。
 
 【体检诊断】：
 {chr(10).join(diag_hints)}
 
-【现有催化剂清单（含 index；locked=true 的条目严禁修改或关闭）】：
-{json.dumps(cats_list[:20], ensure_ascii=False)}
+【待核对/可更新的未发生自持催化剂（含 index）】：
+{json.dumps(editable_cats[:18], ensure_ascii=False)}
 
-【四路官方一手客观证据】：
+【已收口历史节点（仅作防重参考，严禁再改）】：
+{json.dumps(closed_titles[:15], ensure_ascii=False)}
+
+【四路官方一手客观证据（已按最新日期倒序）】：
 {bundle['evidence_text']}
 
 ⚠️ 严格铁律：
-1. 只输出 `confidence: "high"` 且上述一手官方证据中明确写明的事实，绝不脑补、不猜测；
-2. 严禁修改 `locked=true` 或 `owner="competitor"` 的条目；
-3. `close_catalysts`：仅当证据明确表明既有待发生节点已经兑现读出/落地时输出；
-4. `update_catalysts`：仅当官方明确给出了与现有 `date`/`label` 实质不同的最新时间窗口（如 `early '27` → `2027 Q2`）时输出；季度按季末换算（Q1=`03-31`, Q2=`06-30`, Q3=`09-30`, Q4=`12-31`；仅精确到日才 `confirmed:"yes"`，季度/半年为 `"no"`），`timeNote` 填 `[YYYY-MM-DD 来源] 最新口径及英文原话简引`；
-5. `add_catalysts`：仅补缺失的未来关键自持里程碑（`date >= {today_str}`，最多 3 条，不得与现有条目重复，不得添加外部非自持授权项目的低权重节点）；
-6. `add_views`：可选，仅补充核心官方最新定量预期口径；若无变化返回空数组。
+1. **必须逐一核对每一条未发生核心临床/监管催化剂**！绝不能只关闭一条过期项就漏改其他未来催化剂的新时间窗口（例如管理层在 12/15 电话会宣布 26 周 PoC 改为 `2027 Q2`，必须同步输出 `update_catalysts`！）。
+2. **以最新日期的官方材料为准**：严禁拿较早日期的会议（如 11 月旧季报）旧口径去把已有远期时间（如 `2027 年初`）倒改回已过期的旧年份（如 `2026 年底`）！
+3. **常规投行大会（J.P. Morgan / Jefferies / Evercore / Citi / UBS 等）不得设为 `tier="关键"`**，也不要将其新增为关键催化剂。
+4. 只输出 `confidence: "high"` 且一手官方证据明确写明的事实，绝不脑补、不猜测。
+5. `close_catalysts`：仅当证据明确表明既有待发生节点已经兑现读出/落地时输出；
+6. `update_catalysts`：季度按季末换算（Q1=`03-31`, Q2=`06-30`, Q3=`09-30`, Q4=`12-31`；仅精确到日才 `confirmed:"yes"`，季度/半年为 `"no"`），`timeNote` 填 `[YYYY-MM-DD 来源] 最新口径及英文原话简引`；
+7. `add_catalysts`：仅补缺失的未来关键自持里程碑（`date >= {today_str}`，最多 3 条，不得与现有条目重复）。
 
 只返回一个合法 JSON 对象：
 {{
@@ -549,10 +637,18 @@ def reconcile_single_ticker(
             })
     for up in (parsed.get("update_catalysts") or []):
         if isinstance(up, dict) and up.get("confidence") == "high" and isinstance(up.get("index"), int) and not isinstance(up.get("index"), bool):
+            idx = up["index"]
+            if 0 <= idx < len(all_cats) and isinstance(all_cats[idx], dict):
+                old_dt = str(all_cats[idx].get("date") or "")[:10]
+                new_dt_norm, _ = desk_bridge._normalize_catalyst_date_str(up.get("date") or "")
+                # 防倒退护栏：禁止把未来节点倒改回已过期的旧日期
+                if old_dt and new_dt_norm and old_dt >= today_str and new_dt_norm < today_str:
+                    print(f"[INFO] DeskStateAgent blocked stale date regression for {tk_up}[{idx}]: {old_dt} -> {new_dt_norm}")
+                    continue
             tier_a_items.append({
                 "action": "update",
                 "target": "catalysts",
-                "index": up["index"],
+                "index": idx,
                 "fields": {
                     "date": up.get("date") or "",
                     "label": up.get("label") or "",
@@ -568,7 +664,7 @@ def reconcile_single_ticker(
                 "fields": vw,
             })
 
-    all_changes = []
+    all_changes = [f"降级常规大会: {x}" for x in demoted_notes]
     if tier_a_items:
         _, _, notes = desk_bridge.apply_tier_a_objective_items(
             tk_up,
@@ -693,6 +789,7 @@ def run_desk_state_reconciliation(
             rec["lastSuccessAt"] = now_iso
             rec["lastEvidenceHash"] = res.get("evidence_hash") or ""
             rec["lastStatus"] = st
+            rec["agentVersion"] = AGENT_VERSION
             rec["consecutiveFailures"] = 0
             rec["lastError"] = ""
             if res.get("changes"):

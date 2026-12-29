@@ -956,7 +956,7 @@ def _normalize_catalyst_date_str(raw_dt):
 
 
 def _sanitize_catalyst_update_fields(f):
-    allowed = {"status", "outcome", "grade", "date", "label", "timeNote", "confirmed", "atUtc", "timePlan", "metrics", "short"}
+    allowed = {"status", "outcome", "grade", "date", "label", "timeNote", "confirmed", "atUtc", "timePlan", "metrics", "short", "tier"}
     out = {}
     for k, v in (f or {}).items():
         if k not in allowed or v is None:
@@ -964,6 +964,8 @@ def _sanitize_catalyst_update_fields(f):
         if v == "" and k not in ("atUtc",):
             continue
         out[k] = v
+    if out.get("tier") is not None and out.get("tier") not in ("关键", "观察"):
+        out.pop("tier", None)
     if out.get("date"):
         norm_dt, lbl_hint = _normalize_catalyst_date_str(out["date"])
         if norm_dt:
@@ -1927,9 +1929,11 @@ def apply_tier_a_objective_items(
                 if not clean_upd:
                     remaining_items.append(item)
                     continue
-                if cat.get("status") == "已发生" and not clean_upd.get("outcome"):
-                    applied_items.append(item)
-                    continue
+                if cat.get("status") == "已发生":
+                    # 已收口且已有实测结论的催化剂绝不重复覆写；仅当原 outcome 为空且本次补充了 outcome 时允许补填一次
+                    if str(cat.get("outcome") or "").strip() or not clean_upd.get("outcome"):
+                        applied_items.append(item)
+                        continue
 
                 changed = False
                 for k, v in clean_upd.items():
