@@ -218,6 +218,8 @@ def _default_timeout(model, deep_thinking):
         return 32 if deep_thinking else 22
     if model == "gemini-3.5-flash":
         return 45 if deep_thinking else 22
+    if model == "gemini-3-flash-preview":
+        return 45 if deep_thinking else 20
     return 65 if deep_thinking else 45
 
 
@@ -360,7 +362,7 @@ def call_gemini(
                         _cool_key_model(cur_key, model, 45)
                     if e.code == 503:
                         overload_hits += 1
-                        fast_limit = 1 if model in ("gemini-4-hydrogen", "gemini-3.5-flash") else 2
+                        fast_limit = 1 if model in ("gemini-4-hydrogen", "gemini-3.5-flash", "gemini-3-flash-preview") else 2
                         if overload_hits >= fast_limit:
                             mark_model_cooldown(model, 180)
                             print(f"[INFO] Fast-cooling overloaded model {model} for 180s.")
@@ -371,7 +373,7 @@ def call_gemini(
                 print(f"[WARN] Gemini key#{attempt+1} model {model} error: {e}")
                 if isinstance(e, TimeoutError) or "timed out" in str(e).lower():
                     overload_hits += 1
-                    fast_limit = 1 if model in ("gemini-4-hydrogen", "gemini-3.5-flash") else 2
+                    fast_limit = 1 if model in ("gemini-4-hydrogen", "gemini-3.5-flash", "gemini-3-flash-preview") else 2
                     if overload_hits >= fast_limit:
                         mark_model_cooldown(model, 180)
                         print(f"[INFO] Fast-cooling timed-out model {model} for 180s.")

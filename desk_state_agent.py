@@ -633,7 +633,7 @@ def reconcile_single_ticker(
         return {"status": "no_evidence", "evidence_hash": ev_hash, "changes": a0_changes}
 
     if not api_keys or not call_gemini_fn:
-        return {"status": "retry_needed", "error": "missing_gemini_key", "evidence_hash": ev_hash}
+        return {"status": "retry_needed", "error": "missing_gemini_key", "evidence_hash": ev_hash, "changes": a0_changes}
 
     # 步骤 C：单次强结构化 LLM 全量对账（仅将未发生且未锁定的自持催化剂作为可改列表）
     all_cats = t_doc.get("catalysts") or []
@@ -747,17 +747,18 @@ def reconcile_single_ticker(
         )
     except Exception as ge:
         print(f"[WARN] DeskStateAgent LLM error for {tk_up}: {ge}")
-        return {"status": "retry_needed", "error": f"llm_exception: {str(ge)[:120]}", "evidence_hash": ev_hash}
+        return {"status": "retry_needed", "error": f"llm_exception: {str(ge)[:120]}", "evidence_hash": ev_hash, "changes": a0_changes}
 
     if not raw:
-        return {"status": "retry_needed", "error": "llm_unavailable_or_timeout", "evidence_hash": ev_hash}
+        return {"status": "retry_needed", "error": "llm_unavailable_or_timeout", "evidence_hash": ev_hash, "changes": a0_changes}
 
     try:
         parsed = desk_bridge._parse_json_safe(raw)
         if not isinstance(parsed, dict):
             raise ValueError("parsed result is not dict")
     except Exception:
-        return {"status": "retry_needed", "error": "invalid_json", "evidence_hash": ev_hash}
+        print(f"[WARN] DeskStateAgent invalid JSON for {tk_up} ({model_used}): {str(raw)[:160]}")
+        return {"status": "retry_needed", "error": "invalid_json", "evidence_hash": ev_hash, "changes": a0_changes}
 
     # 步骤 D：安全合并落库（含硬性护栏）
     tier_a_items = []
@@ -945,6 +946,7 @@ def run_desk_state_reconciliation(
     ok_cnt = 0
     retry_cnt = 0
     all_changes = []
+    retry_details = []
 
     for d in diags:
         if evaluated >= max_tickers_per_pass:
@@ -990,6 +992,9 @@ def run_desk_state_reconciliation(
             rec["lastStatus"] = "retry_needed"
             rec["lastError"] = str(res.get("error") or "unknown")[:120]
             rec["consecutiveFailures"] = int(rec.get("consecutiveFailures") or 0) + 1
+            if res.get("changes"):
+                all_changes.extend(f"{tk_up}: {c}" for c in res["changes"][:5])
+            retry_details.append(f"{tk_up}({rec['lastError']})")
             retry_cnt += 1
         ticker_states[tk_up] = rec
 
@@ -1007,7 +1012,7 @@ def run_desk_state_reconciliation(
 
     print(
         f"[INFO] DeskStateAgent pass: evaluated={evaluated} ok={ok_cnt} retry={retry_cnt} "
-        f"changes={all_changes[:12]}"
+        f"retries={retry_details} changes={all_changes[:12]}"
     )
     return {
         "evaluated": evaluated,

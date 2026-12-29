@@ -1459,6 +1459,62 @@ class TestDeskStateAgent(unittest.TestCase):
         self.assertEqual(store["ABSI"]["catalysts"][0]["status"], "待发生")
         self.assertEqual(store["ABSI"]["catalysts"][1]["tier"], "观察")
 
+    def test_gemini_3_flash_preview_timeout_and_fast_503_cooldown_and_retry_keeps_a0_changes(self):
+        self.assertEqual(gemini_client._default_timeout("gemini-3-flash-preview", False), 20)
+        self.assertEqual(gemini_client._default_timeout("gemini-3-flash-preview", True), 45)
+
+        gemini_client.reset_pool_state()
+        called_models = []
+
+        def fake_urlopen(req, timeout=20):
+            url = req.full_url
+            if "gemini-3-flash-preview" in url:
+                called_models.append("gemini-3-flash-preview")
+                raise urllib.error.HTTPError(url, 503, "Service Unavailable", {}, io.BytesIO(b"busy"))
+            called_models.append("gemini-3.5-flash-lite")
+            body = json.dumps({"candidates": [{"content": {"parts": [{"text": "{}"}]}}]}).encode("utf-8")
+            resp = MagicMock()
+            resp.read.return_value = body
+            resp.__enter__.return_value = resp
+            resp.__exit__.return_value = False
+            return resp
+
+        try:
+            with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+                txt, used = gemini_client.call_gemini(
+                    ["k1", "k2"],
+                    "ping",
+                    expect_json=True,
+                    deep_thinking=False,
+                    models=["gemini-3-flash-preview", "gemini-3.5-flash-lite"],
+                )
+            self.assertEqual(txt, "{}")
+            self.assertEqual(used, "gemini-3.5-flash-lite")
+            # Must fail fast on the FIRST 503 without retrying k2 on gemini-3-flash-preview
+            self.assertEqual(called_models, ["gemini-3-flash-preview", "gemini-3.5-flash-lite"])
+            self.assertFalse(gemini_client.is_model_available("gemini-3-flash-preview"))
+        finally:
+            gemini_client.reset_pool_state()
+
+        # Verify retry_needed preserves Step A0 healed changes
+        heal_store = {
+            "ABSI": {
+                "catalysts": [
+                    {"title": "ABS-201 完整 PoC（26 周，脱发）", "short": "26 周完整 PoC", "owner": "self", "date": "2027-03-31", "status": "已发生", "outcome": "误关"}
+                ],
+                "sources": [], "expect": {"views": []}, "alerts": [],
+            }
+        }
+        bundle = {"evidence_text": "Official", "primary_url": "https://x", "evidence_hash": "h_a0", "source_count": 1}
+        with patch.object(desk_bridge, "get_doc_with_meta", side_effect=lambda c, k, timeout=8: (json.loads(json.dumps(heal_store[k])), "t1")), \
+             patch.object(desk_bridge, "patch_doc", side_effect=lambda c, k, d, **kw: heal_store[k].update(d) or 200), \
+             patch.object(desk_state_agent, "gather_official_evidence_bundle", return_value=bundle):
+            res = desk_state_agent.reconcile_single_ticker(
+                "ABSI", heal_store["ABSI"], "t1", {"ticker": "ABSI"}, {}, {}, ["k1"], lambda *a, **kw: (None, None), today_str="2026-12-29"
+            )
+        self.assertEqual(res["status"], "retry_needed")
+        self.assertTrue(any("恢复误收口远期节点" in c for c in res.get("changes", [])))
+
 
 if __name__ == "__main__":
     unittest.main()
