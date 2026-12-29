@@ -3572,6 +3572,22 @@ def main(duration_minutes=0):
                     )
                 except Exception as cte:
                     print(f"[WARN] ClinicalTrials.gov silent diff check error: {cte}")
+            if time.time() < end_time - 150:
+                try:
+                    import desk_state_agent
+                    with bg_worker_lock:
+                        da_portfolio = list(portfolio)
+                        da_vk = vault_knowledge
+                    desk_state_agent.run_desk_state_reconciliation(
+                        access_token,
+                        config,
+                        da_portfolio,
+                        vault_knowledge=da_vk,
+                        deadline=end_time - 45,
+                        max_tickers_per_pass=3,
+                    )
+                except Exception as dae:
+                    print(f"[WARN] DeskStateAgent reconciliation error: {dae}")
 
         try:
             while time.time() < end_time:

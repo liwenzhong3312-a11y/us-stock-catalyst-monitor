@@ -65,7 +65,10 @@
   - 部署于 Google Apps Script：每 15 分钟巡检 `monitor.yml`（清理 >25m 僵尸排队、失联/连续失败发红警）、每日 `05:20 BJ` 触发 `daily_sync.yml`、每日 `07:50 BJ` 核查行情新鲜度（内置 NYSE 休市日防误报）、每日 `08:30 BJ` 发送早安体检简报。
 - **代码修改同步规范**：每次修改代码后，必须运行 `py_compile` 与离线单元测试并通过 `git commit` 与 `git push origin main` 同步至 GitHub 云端。
 
-### (4) 与《生科标的研究台》的云端桥接 (`desk_bridge.py`, `import_worker.py`, `stockanalysis_transcripts.py`, `webcast_pipeline.py`)
+### (4) 与《生科标的研究台》的云端桥接 (`desk_state_agent.py`, `desk_bridge.py`, `import_worker.py`, `stockanalysis_transcripts.py`, `webcast_pipeline.py`)
+- **统一智能自动状态管家 (`desk_state_agent.py`)**：
+  - 彻底替代零散临时补丁，在后台线程对研究台全部已建档标的平等执行 0-Token 确定性体检（`missing_next_catalyst` / 过期未收口 / `pending` 客观待审 / 12h 周期复检或 `retry_needed`），并聚合 4 路一手官方证据（StockAnalysis 近 90 天实录、ClinicalTrials.gov v2 活跃试验、Vault 官方摘要、研究台已归档公告），单次强结构化对账自动**补空白、改滞后、关过期**；
+  - 失败诚实记录 `retry_needed`（保留旧 `lastSuccessAt` 绝不假完成，下轮自动续跑），健康且证据指纹未变时 0-Token 短路跳过，严格保护 `by='本人'`/`★`。
 - **先推微信、后异步桥接**：
   1. 微信深度解读前按单标的读取预设 `Beat/Meet/Miss` 标尺与共享基准库（不阻塞首推）；
   2. 微信推送与 Sheet 归档完成后，通过后台异步队列写入研究台 `alerts` / `events` / `media`，**所有对 `tickers/{tk}` 的写入一律携带 `updateMask.fieldPaths` 并配合重读合并/乐观锁**，绝不覆盖用户手动编辑字段；

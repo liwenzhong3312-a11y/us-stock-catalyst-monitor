@@ -46,12 +46,12 @@ DEEP_MODELS = [
 ]
 
 ANALYST_MODELS = [
-    "gemini-3.5-flash",
     "gemini-3-flash-preview",
-    "gemini-4-hydrogen",
     "gemini-3.5-flash-lite",
     "gemini-3.1-flash-lite",
     "gemini-flash-lite-latest",
+    "gemini-3.5-flash",
+    "gemini-4-hydrogen",
 ]
 
 THINKING_CAPABLE_PREFIXES = (

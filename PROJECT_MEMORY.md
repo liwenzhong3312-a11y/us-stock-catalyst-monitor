@@ -21,7 +21,7 @@
 - `9ac4aa6`：跨对话 `.md` 自动同步机制上线（修复 `.agents/rules/project-context.md` `trigger: always_on` 并内联 `PROJECT_MEMORY.md`，更新 `AGENTS.md` 跨仓库总账本）。
 - **交易纪律引擎落地（`trade_advisor.py`）**：100% 云端 GitHub Actions 运行的确定性风控与做 T 引擎上线并接入 `monitor.py`，覆盖 NYSE 休市日历、盘前 `08:40–09:28 ET` 行动卡与盘中 `09:35–15:55 ET` 4 类纪律哨兵（`BREAK_20D_LOW` / `T_SELL_ZONE` / `T_BUY_ZONE` / `TREND_RECLAIM`），21 项单元测试与 5 只实盘 `--dry-run` 验证通过。
 - **云端体检与 3 项隐患修复（2026-12-28）**：已更新 `biotech-research-desk` 的 `IBKR_FLEX_TOKEN` 恢复盈透实盘同步（`daily_sync.yml #30`）；修复 `stockanalysis_transcripts.py` 兼容新版 `speakers` + `compactTurns` 逐字稿结构；升级 `monitor.py` Gmail IMAP 轻量头信息/大小预过滤与运行期无关邮件去重缓存（`monitor.yml` 步骤超时扩至 18m）；修复 `macro_sentinel.py` BLS CPI/NFP 403 降级通道、`nextweek` 404 静默与休市日涨跌显示 `+0.0%` 问题。
-- **档位 A 客观事实全自动落库上线（2026-12-29）**：新增 `desk_bridge.apply_tier_a_objective_items` 与 `sync_official_catalyst_timelines_from_text`，官方来源催化剂时间表更新（如 `ABSI` 26 周 PoC 从 `early '27` 更新至 `2027 Q2`，无损追加 `timeNote`）、`sources`、`expect.views` 与 SEC 新增 `finance.quarters` 自动直接写入研究台并 `alerts` 留痕（严格保护 `by='本人'`/`★`）；主观模块仍留待审核；内置一次性云端回补 `tierA_backfill_v1`。
+- **统一智能状态管家 `desk_state_agent.py` 重构上线（2026-12-29）**：移除旧临时回补 `tierA_backfill_v1`（曾因 Gemini 503/超时误标完成），上线统一全标的平等智能管家 `desk_state_agent.py`（0-Token 体检补空白/改滞后/关过期 + 4 路官方证据聚合 + 失败诚实记录 `retry_needed` 自动续跑 + 指纹未变短路）；将 `gemini_client.ANALYST_MODELS` 重排为实测秒回模型优先（`gemini-3-flash-preview` / `gemini-3.5-flash-lite` / `gemini-3.1-flash-lite`），易超时的 `gemini-3.5-flash` / `gemini-4-hydrogen` 移至末尾兜底。
 
 ## 四、后续可选演进方向
 - 若手机端尚未开通 Antigravity Remote Agents（无 `Remote` 云端入口），可在《生科标的研究台》网页端补充轻量移动问答入口（Python 硬规则计算数值 + 云端大模型做定性解读），无需电脑常驻开机。

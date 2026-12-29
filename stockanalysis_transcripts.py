@@ -560,125 +560,6 @@ def _dismiss_superseded_webcast_errors(existing_props, sym, dt_str, event_title,
     return dismissed
 
 
-def run_tier_a_backfill_once(config, portfolio, existing_props, watcher, deadline=None):
-    """
-    一次性云端回补（受 macro/transcript_watcher.tierA_backfill_v1 控制）：
-    1. 将现有 pending 提案中属于档位 A 的客观项直接落库；
-    2. 对近 30 天已建档标的的 StockAnalysis 官方实录（优先 ABSI）运行专项催化剂时间表同步，
-       立即刷新类似 ABS-201 26周读出(2027 Q2)的滞后倒计时。
-    """
-    if not desk_bridge.is_enabled() or (watcher or {}).get("tierA_backfill_v1"):
-        return False
-    if deadline and deadline - time.time() < 120:
-        return False
-
-    api_keys = vault_sync.parse_api_keys((config or {}).get("GEMINI_API_KEY", ""))
-    now_utc = datetime.datetime.now(datetime.timezone.utc)
-    now_iso = now_utc.isoformat()
-
-    # 1) 回补积压的 pending 提案（最多 15 条）
-    p_cnt = 0
-    for pid, pdoc in list((existing_props or {}).items()):
-        if p_cnt >= 15 or (deadline and deadline - time.time() < 60):
-            break
-        if not isinstance(pdoc, dict) or pdoc.get("status") != "pending":
-            continue
-        sym = str(pdoc.get("sym") or "").upper().strip()
-        items = pdoc.get("items") or []
-        if not sym or not items or not desk_bridge.has_desk_ticker(sym):
-            continue
-        src = str(pdoc.get("source") or "")
-        is_off = any(k in src for k in ("内部", "Webcast", "StockAnalysis", "官方", "SEC", "IR"))
-        doc_url = str(pdoc.get("webcastUrl") or "")
-        applied, remaining, notes = desk_bridge.apply_tier_a_objective_items(
-            sym, items, is_official_source=is_off, source_label=src, doc_url=doc_url
-        )
-        if applied:
-            patch_p = {}
-            if remaining:
-                patch_p["items"] = remaining[:25]
-                old_sum = str(pdoc.get("summary") or "")
-                prefix = f"✅ 已自动落库 {len(applied)} 项客观事实；以下 {len(remaining)} 项待审核：\n"
-                if prefix not in old_sum:
-                    patch_p["summary"] = (prefix + old_sum)[:1500]
-            else:
-                patch_p["status"] = "applied"
-                patch_p["doneAt"] = now_iso
-                patch_p["items"] = applied[:25]
-            try:
-                desk_bridge.patch_doc("proposals", pid, patch_p, timeout=8, update_mask=list(patch_p.keys()))
-                pdoc.update(patch_p)
-            except Exception as pe:
-                print(f"[WARN] Backfill proposal update failed for {pid}: {pe}")
-        p_cnt += 1
-
-    # 2) 回补近 30 天官方实录的催化剂时间表（优先 ABSI）
-    if api_keys:
-        min_dt = (now_utc - datetime.timedelta(days=30)).strftime("%Y-%m-%d")
-        ordered_stocks = sorted(
-            [s for s in (portfolio or []) if s.get("ticker")],
-            key=lambda s: (0 if str(s.get("ticker")).upper() == "ABSI" else 1, str(s.get("ticker")).upper()),
-        )
-        seen_tks = set()
-        t_cnt = 0
-        for s in ordered_stocks:
-            if t_cnt >= 6 or (deadline and deadline - time.time() < 60):
-                break
-            sym = str(s.get("ticker")).upper().strip()
-            if sym in seen_tks or sym == "GENSCI" or not desk_bridge.has_desk_ticker(sym):
-                continue
-            seen_tks.add(sym)
-            try:
-                sa_items = fetch_transcript_list(sym, timeout=10)
-            except Exception:
-                continue
-            for it in sa_items[:4]:
-                if t_cnt >= 6 or (deadline and deadline - time.time() < 60):
-                    break
-                dt_s = str(it.get("eventDate") or "")[:10]
-                slug = str(it.get("detailSlug") or "").strip()
-                if not dt_s or dt_s < min_dt or not slug:
-                    continue
-                if not re.search(r"(?i)(study|result|update|q[1-4]|fy|earnings|conference|r-d)", slug):
-                    continue
-                try:
-                    tq = fetch_transcript_detail(sym, slug, timeout=12)
-                    txt = build_verbatim_transcript_text(tq)
-                    if len(txt) < 600:
-                        continue
-                    src_url = f"https://stockanalysis.com/stocks/{sym.lower()}/transcripts/{slug}/"
-                    notes = desk_bridge.sync_official_catalyst_timelines_from_text(
-                        tk=sym,
-                        source_title=str((tq or {}).get("eventTitle") or it.get("eventTitle") or slug),
-                        source_date=dt_s,
-                        source_text=txt,
-                        source_url=src_url,
-                        api_keys=api_keys,
-                        call_gemini_fn=vault_sync.call_gemini_with_rotation,
-                    )
-                    if notes:
-                        print(f"[INFO] Tier-A backfill updated {sym} ({slug}): {' | '.join(notes)}")
-                    t_cnt += 1
-                except Exception as be:
-                    print(f"[WARN] Tier-A backfill skipped {sym}/{slug}: {be}")
-
-    try:
-        desk_bridge.patch_doc(
-            "macro",
-            "transcript_watcher",
-            {"tierA_backfill_v1": True},
-            timeout=8,
-            update_mask=["tierA_backfill_v1"],
-        )
-        if isinstance(watcher, dict):
-            watcher["tierA_backfill_v1"] = True
-        print("[INFO] Completed one-time Tier-A backfill (tierA_backfill_v1=True).")
-        return True
-    except Exception as we:
-        print(f"[WARN] Failed setting tierA_backfill_v1 flag: {we}")
-        return False
-
-
 def sync_stockanalysis_transcripts(
     access_token,
     config,
@@ -705,19 +586,6 @@ def sync_stockanalysis_transcripts(
         except Exception:
             watcher = {}
 
-    existing_props = {}
-    if desk_bridge.is_enabled():
-        try:
-            existing_props = desk_bridge.list_collection("proposals", timeout=8)
-        except Exception:
-            existing_props = {}
-
-    if not watcher.get("tierA_backfill_v1"):
-        try:
-            run_tier_a_backfill_once(config, portfolio, existing_props, watcher, deadline=deadline)
-        except Exception as bf_err:
-            print(f"[WARN] Tier-A backfill error: {bf_err}")
-
     last_dt = _parse_iso_utc(watcher.get("updatedAt"))
     if last_dt and (now_utc - last_dt).total_seconds() < scan_interval_sec:
         return 0
@@ -728,6 +596,13 @@ def sync_stockanalysis_transcripts(
         v_ids, vault_knowledge = vault_sync.load_vault_sheet_records(access_token)
     except Exception:
         v_ids, vault_knowledge = set(), {}
+
+    existing_props = {}
+    if desk_bridge.is_enabled():
+        try:
+            existing_props = desk_bridge.list_collection("proposals", timeout=8)
+        except Exception:
+            existing_props = {}
 
     min_date = (now_utc - datetime.timedelta(days=max_age_days)).strftime("%Y-%m-%d")
     uniq_stocks = []
