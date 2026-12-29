@@ -27,7 +27,7 @@ import gemini_client
 import stockanalysis_transcripts
 import vault_sync
 
-AGENT_VERSION = "v2"
+AGENT_VERSION = "v3"
 
 _ROUTINE_CONF_RE = re.compile(
     r"(?i)(j\.?\s*p\.?\s*morgan|\bjpm\b|jefferies|evercore|healthconx|citi\b|ubs\b|"
@@ -76,6 +76,25 @@ def _is_locked_catalyst(cat):
     return bool(cat.get("by") == "本人" or "★" in str(cat.get("title") or ""))
 
 
+def _is_key_tier(cat):
+    """与前端 live_v.html 的 keyCats(t) 严格一致：(c.tier || '关键') === '关键'。"""
+    return (str(cat.get("tier") or "").strip() or "关键") == "关键"
+
+
+def _days_between_iso(d_from, d_to):
+    """安全计算两个 YYYY-MM-DD 日期的天数差 (d_to - d_from)，无效返回 None。"""
+    s1 = str(d_from or "")[:10]
+    s2 = str(d_to or "")[:10]
+    if not (re.match(r"^\d{4}-\d{2}-\d{2}$", s1) and re.match(r"^\d{4}-\d{2}-\d{2}$", s2)):
+        return None
+    try:
+        dt1 = datetime.date.fromisoformat(s1)
+        dt2 = datetime.date.fromisoformat(s2)
+        return (dt2 - dt1).days
+    except ValueError:
+        return None
+
+
 def diagnose_ticker_state(
     tk,
     t_doc,
@@ -103,11 +122,26 @@ def diagnose_ticker_state(
         c for c in self_pending
         if str(c.get("date") or "")[:10] >= today_str
     ]
+    future_key_self = [
+        c for c in future_self
+        if _is_key_tier(c) and not is_routine_conference_catalyst(c)
+    ]
     overdue_self = [
         c for c in self_pending
         if str(c.get("date") or "")[:10] and str(c.get("date") or "")[:10] < today_str
     ]
-    missing_next_catalyst = (len(future_self) == 0)
+    misclosed_future_count = 0
+    for c in cats:
+        if not isinstance(c, dict):
+            continue
+        if c.get("owner") == "competitor" or _is_locked_catalyst(c):
+            continue
+        if c.get("status") == "已发生":
+            delta = _days_between_iso(today_str, c.get("date") or "")
+            if delta is not None and delta > 60:
+                misclosed_future_count += 1
+
+    missing_next_catalyst = (len(future_key_self) == 0)
 
     pending_prop_ids = [
         pid for pid, p in (pending_props or {}).items()
@@ -127,13 +161,13 @@ def diagnose_ticker_state(
         and ((now_utc - last_ok_dt).total_seconds() < float(interval_hours) * 3600.0)
     )
 
-    # 冷却期内除非顶部完全空白，否则绝不反复重跑（彻底杜绝因残留主观待审或暂无法收口节点引发的死循环）
+    # 冷却期内若顶部关键事件空白或存在明显误收口的远期节点，必须强制唤醒自愈
     if in_cooldown:
-        needs_reconcile = bool(missing_next_catalyst)
+        needs_reconcile = bool(missing_next_catalyst or misclosed_future_count > 0)
     else:
         needs_reconcile = True
 
-    if missing_next_catalyst:
+    if missing_next_catalyst or misclosed_future_count > 0:
         priority = 0
     elif overdue_self:
         priority = 1
@@ -147,6 +181,8 @@ def diagnose_ticker_state(
         "missing_next_catalyst": missing_next_catalyst,
         "overdue_count": len(overdue_self),
         "future_count": len(future_self),
+        "future_key_count": len(future_key_self),
+        "misclosed_future_count": misclosed_future_count,
         "pending_prop_ids": pending_prop_ids,
         "never_succeeded": never_succeeded,
         "retry_needed": retry_needed,
@@ -204,7 +240,7 @@ def gather_official_evidence_bundle(
         recent_sa.sort(key=lambda x: str(x.get("eventDate") or ""), reverse=True)
         picked_sa = recent_sa[:2]
 
-        for it in picked_sa:
+        for idx_sa, it in enumerate(picked_sa):
             slug = str(it.get("detailSlug") or "").strip()
             dt_s = str(it.get("eventDate") or "")[:10]
             tit = str(it.get("eventTitle") or slug).strip()
@@ -214,7 +250,8 @@ def gather_official_evidence_bundle(
                 full_txt = stockanalysis_transcripts.build_verbatim_transcript_text(tq)
                 if len(full_txt) < 300:
                     continue
-                excerpt = desk_bridge._select_timeline_relevant_excerpt(full_txt, max_chars=4500)
+                sa_limit = 5500 if idx_sa == 0 else 3000
+                excerpt = desk_bridge._select_timeline_relevant_excerpt(full_txt, max_chars=sa_limit)
                 sections.append(f"【官方实录 | {dt_s} | {tit}】({url})\n{excerpt}")
                 evidence_sigs.append(f"SA:{slug}:{dt_s}")
                 if not primary_url:
@@ -365,6 +402,56 @@ def _is_duplicate_catalyst(new_cat, existing_cats):
     return False
 
 
+def _heal_misclosed_future_catalysts(tk_up, today_str, timeout=8):
+    """0-Token 确定性自愈：恢复未锁定、自持、date > today + 60 天却被误标为『已发生』的远期催化剂。"""
+    for attempt in range(2):
+        t_doc, upd_time = desk_bridge.get_doc_with_meta("tickers", tk_up, timeout=timeout)
+        if not isinstance(t_doc, dict):
+            return []
+        cats = [dict(c) for c in (t_doc.get("catalysts") or [])]
+        healed = []
+        for c in cats:
+            if c.get("owner") == "competitor" or _is_locked_catalyst(c):
+                continue
+            if c.get("status") == "已发生":
+                delta = _days_between_iso(today_str, c.get("date") or "")
+                if delta is not None and delta > 60:
+                    c["status"] = "待发生"
+                    c.pop("outcome", None)
+                    c.pop("grade", None)
+                    healed.append(str(c.get("short") or c.get("title") or "")[:36])
+        if not healed:
+            return []
+        alerts = [dict(a) for a in (t_doc.get("alerts") or [])]
+        alerts.insert(0, {
+            "date": today_str,
+            "kind": "自动更新",
+            "level": "中",
+            "read": "no",
+            "title": f"[智能状态管家已自动修复] {tk_up} · 恢复误收口的未来催化剂",
+            "detail": f"检测到远期节点被误标为「已发生」，已自动恢复为「待发生」并清理误填结论：{'；'.join(healed)}。",
+            "url": "",
+        })
+        try:
+            desk_bridge.patch_doc(
+                "tickers",
+                tk_up,
+                {"catalysts": cats, "alerts": alerts[:80]},
+                timeout=timeout,
+                update_mask=["catalysts", "alerts"],
+                expected_update_time=upd_time or None,
+            )
+            return healed
+        except urllib.error.HTTPError as he:
+            if he.code in (409, 412) and attempt == 0:
+                continue
+            return []
+        except Exception as e:
+            print(f"[WARN] DeskStateAgent heal misclosed failed for {tk_up}: {e}")
+            return []
+    return []
+
+
 def _demote_routine_conference_catalysts(tk_up, today_str, timeout=8):
     """自动将未发生、未锁定且误标为『关键』的常规投行大会降为『观察』，避免抢占顶部核心临床倒计时。"""
     for attempt in range(2):
@@ -495,7 +582,17 @@ def reconcile_single_ticker(
     if not today_str:
         today_str = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=8)).strftime("%Y-%m-%d")
 
-    # 步骤 A0：先在内存检查是否存在误标为「关键」的常规投行大会，有则自动降为「观察」（零多余网络请求）
+    # 步骤 A0：0-Token 自愈误收口的远期催化剂 + 降级误标为「关键」的常规投行大会
+    has_misclosed_future = any(
+        isinstance(c, dict)
+        and c.get("owner") != "competitor"
+        and not _is_locked_catalyst(c)
+        and c.get("status") == "已发生"
+        and ((_days_between_iso(today_str, c.get("date") or "") or -1) > 60)
+        for c in (t_doc.get("catalysts") or [])
+    )
+    healed_notes = _heal_misclosed_future_catalysts(tk_up, today_str, timeout=timeout) if has_misclosed_future else []
+
     has_key_conf = any(
         isinstance(c, dict)
         and c.get("owner") != "competitor"
@@ -508,12 +605,13 @@ def reconcile_single_ticker(
     demoted_notes = _demote_routine_conference_catalysts(tk_up, today_str, timeout=timeout) if has_key_conf else []
     # 步骤 A：先消化积压的 pending 提案客观项
     digested = _digest_pending_proposals_for_ticker(tk_up, pending_props)
-    if digested or demoted_notes:
+    if digested or demoted_notes or healed_notes:
         fresh_doc, fresh_ut = desk_bridge.get_doc_with_meta("tickers", tk_up, timeout=timeout)
         if isinstance(fresh_doc, dict):
             t_doc, upd_time = fresh_doc, fresh_ut
 
     diag = diagnose_ticker_state(tk_up, t_doc, pending_props, today_str, state_rec=state_rec)
+    a0_changes = [f"恢复误收口远期节点: {x}" for x in healed_notes] + [f"降级常规大会: {x}" for x in demoted_notes]
 
     # 步骤 B：聚齐 4 路一手官方证据
     bundle = gather_official_evidence_bundle(
@@ -524,27 +622,49 @@ def reconcile_single_ticker(
     # 0-Token 幂等短路：版本一致、健康且证据指纹未变直接跳过 LLM
     if (
         not diag["missing_next_catalyst"]
+        and diag.get("misclosed_future_count", 0) == 0
         and str((state_rec or {}).get("agentVersion") or "") == AGENT_VERSION
         and (state_rec or {}).get("lastSuccessAt")
         and diag["last_evidence_hash"] == ev_hash
     ):
-        return {"status": "unchanged", "evidence_hash": ev_hash, "changes": [f"降级常规大会: {x}" for x in demoted_notes]}
+        return {"status": "unchanged", "evidence_hash": ev_hash, "changes": a0_changes}
 
     if not bundle["evidence_text"].strip():
-        return {"status": "no_evidence", "evidence_hash": ev_hash, "changes": [f"降级常规大会: {x}" for x in demoted_notes]}
+        return {"status": "no_evidence", "evidence_hash": ev_hash, "changes": a0_changes}
 
     if not api_keys or not call_gemini_fn:
         return {"status": "retry_needed", "error": "missing_gemini_key", "evidence_hash": ev_hash}
 
     # 步骤 C：单次强结构化 LLM 全量对账（仅将未发生且未锁定的自持催化剂作为可改列表）
     all_cats = t_doc.get("catalysts") or []
+    unclosed_read_benchmarks = [
+        str(r.get("cat") or "").strip()
+        for r in (((t_doc.get("expect") or {}).get("reads")) or [])
+        if isinstance(r, dict) and str(r.get("cat") or "").strip() and not str(r.get("result") or "").strip()
+    ]
+    unclosed_read_set = set(unclosed_read_benchmarks)
+
     editable_cats = []
     closed_titles = []
+    closed_cats_detail = []
+    has_closed_matching_unclosed_read = False
     for idx, c in enumerate(all_cats):
         if not isinstance(c, dict):
             continue
         if c.get("status") in ("已发生", "取消"):
-            closed_titles.append(str(c.get("short") or c.get("title") or "")[:40])
+            c_title = str(c.get("title") or "").strip()
+            closed_titles.append(str(c.get("short") or c_title)[:40])
+            if c.get("status") == "已发生" and c.get("owner") != "competitor" and not _is_locked_catalyst(c):
+                if c_title in unclosed_read_set:
+                    has_closed_matching_unclosed_read = True
+                closed_cats_detail.append({
+                    "index": idx,
+                    "title": c_title,
+                    "short": c.get("short", ""),
+                    "tier": c.get("tier", "关键"),
+                    "date": c.get("date", ""),
+                    "outcome": str(c.get("outcome") or "")[:120],
+                })
             continue
         if c.get("owner") == "competitor" or _is_locked_catalyst(c):
             continue
@@ -560,39 +680,58 @@ def reconcile_single_ticker(
 
     diag_hints = []
     if diag["missing_next_catalyst"]:
-        diag_hints.append("⚠️ 当前研究台【下一个关键催化剂为空白】（无日期 >= 今日的未发生自持节点），请务必从官方证据中补全未来 1~3 个核心自持里程碑（如关键临床读出/BLA/PDUFA/财报/启动节点）！")
+        diag_hints.append("⚠️ 当前研究台【下一个关键催化剂为空白】（无 `tier=\"关键\"` 且日期 >= 今日的未发生核心自持节点），请务必排查是否已有核心未来节点被误收口（优先走 `reopen_catalysts` 恢复）或误标为 `tier=\"观察\"`（走 `update_catalysts` 附带 `tier:\"关键\"`），否则再从官方证据补全 1~3 个核心自持里程碑！")
+    if has_closed_matching_unclosed_read:
+        diag_hints.append("⚠️ 检测到某些已标为「已发生」的催化剂在 `expect.reads` 中仍挂着未收口量化标尺，请重点核查其是否被误收口（例如把中期读出误关成完整 PoC）！")
     if diag["overdue_count"] > 0:
         diag_hints.append(f"⚠️ 当前存在 {diag['overdue_count']} 条日期已过期但状态仍未收口的催化剂，请对照证据判断是否已发生并填入实测结论收口（若仅时间推迟请 update 新时间）。")
     if not diag_hints:
         diag_hints.append("请逐一核对下面每一条未发生核心催化剂的时间窗口是否有官方最新更新（不能只处理过期项就漏改未来节点的新时间！），以及是否有遗漏的重要官方预期视图。")
 
+    show_closed_detail = bool(diag["missing_next_catalyst"] or has_closed_matching_unclosed_read)
+    closed_block = (
+        f"【已收口自持节点详情（仅在官方证据明确证实其『尚未发生/被误关』时通过 reopen_catalysts 恢复原条目，严禁改名新建）】：\n"
+        f"{json.dumps(closed_cats_detail[:15], ensure_ascii=False)}"
+        if show_closed_detail
+        else f"【已收口历史节点（仅作防重参考，严禁再改）】：\n{json.dumps(closed_titles[:15], ensure_ascii=False)}"
+    )
+    bench_block = (
+        f"\n【研究台仍挂着未收口量化标尺/卖方对比的核心读出 (expect.reads)】：\n"
+        f"{json.dumps(unclosed_read_benchmarks[:10], ensure_ascii=False)}\n"
+        if unclosed_read_benchmarks
+        else ""
+    )
+
     prompt = f"""你是《生科标的研究台》的统一智能自动状态管家。今天日期：{today_str}。标的：{tk_up}（{(stock or {}).get('company') or (t_doc or {}).get('name') or tk_up}）。
 
 【体检诊断】：
 {chr(10).join(diag_hints)}
-
+{bench_block}
 【待核对/可更新的未发生自持催化剂（含 index）】：
 {json.dumps(editable_cats[:18], ensure_ascii=False)}
 
-【已收口历史节点（仅作防重参考，严禁再改）】：
-{json.dumps(closed_titles[:15], ensure_ascii=False)}
+{closed_block}
 
 【四路官方一手客观证据（已按最新日期倒序）】：
 {bundle['evidence_text']}
 
 ⚠️ 严格铁律：
-1. **必须逐一核对每一条未发生核心临床/监管催化剂**！绝不能只关闭一条过期项就漏改其他未来催化剂的新时间窗口（例如管理层在 12/15 电话会宣布 26 周 PoC 改为 `2027 Q2`，必须同步输出 `update_catalysts`！）。
-2. **以最新日期的官方材料为准**：严禁拿较早日期的会议（如 11 月旧季报）旧口径去把已有远期时间（如 `2027 年初`）倒改回已过期的旧年份（如 `2026 年底`）！
-3. **常规投行大会（J.P. Morgan / Jefferies / Evercore / Citi / UBS 等）不得设为 `tier="关键"`**，也不要将其新增为关键催化剂。
-4. 只输出 `confidence: "high"` 且一手官方证据明确写明的事实，绝不脑补、不猜测。
-5. `close_catalysts`：仅当证据明确表明既有待发生节点已经兑现读出/落地时输出；
-6. `update_catalysts`：季度按季末换算（Q1=`03-31`, Q2=`06-30`, Q3=`09-30`, Q4=`12-31`；仅精确到日才 `confirmed:"yes"`，季度/半年为 `"no"`），`timeNote` 填 `[YYYY-MM-DD 来源] 最新口径及英文原话简引`；
-7. `add_catalysts`：仅补缺失的未来关键自持里程碑（`date >= {today_str}`，最多 3 条，不得与现有条目重复）。
+1. **必须逐一核对每一条未发生核心临床/监管催化剂**！绝不能只关闭一条过期项就漏改其他未来催化剂的新时间窗口（例如管理层在 12/15 电话会宣布 26 周 PoC 改为 `2027 Q2`，必须同步更新！）。
+2. **严禁张冠李戴**：更新任何催化剂的时间或状态前，必须核对**药物名称 + 适应症 + 试验阶段/周数**完全一致（例：脱发 HEADLINE 26 周 PoC 的 `2027 Q2` 绝不能套用到子宫内膜异位症 PoC 上；26 周完整 PoC 绝不能因 13 周中期读出而关闭）。若发现现有条目存在明显逻辑倒挂（如同一适应症 PoC 早于 II 期启动），请一并按官方最新口径修正。
+3. **严格收口证据标准**：`close_catalysts` 仅当官方证据以过去时明确宣布已正式完成/读出/获批落地，且能引用具体实测数据或公告日期时输出；**绝对禁止仅因原预计时间到达年底（如 `2026 年底`）或旧会议曾预期 2026 完成就猜测其已发生**！
+4. **以最新日期的官方材料为准**：严禁拿较早日期的会议（如 11 月旧季报）旧口径去把已有远期时间（如 `2027 年初`）倒改回已过期的旧年份（如 `2026 年底`）！
+5. **常规投行大会（J.P. Morgan / Jefferies / Evercore / Citi / UBS 等）不得设为 `tier="关键"`**，也不要将其新增为关键催化剂。
+6. 当【下一个关键催化剂为空白】且某条未来核心临床/监管节点被误标为 `tier="观察"` 时，可在 `update_catalysts` 中附带 `"tier": "关键"` 恢复其关键级别（常规投行大会除外）。
+7. 只输出 `confidence: "high"` 且一手官方证据明确写明的事实，绝不脑补、不猜测。
+8. `reopen_catalysts`：仅当上方提供了已收口自持节点详情，且一手官方证据明确证明某条曾被标为 `已发生` 的催化剂其实尚未发生（如 13 周中期读出被误当成 26 周完整 PoC 关闭，而最新实录明确写明 26 周完整结果预计在 `2027 Q2`）时，才输出 `reopen_catalysts` 恢复原条目（严禁改名新建，以保持与 `expect.reads` 标尺绑定）。
+9. `update_catalysts`：季度按季末换算（Q1=`03-31`, Q2=`06-30`, Q3=`09-30`, Q4=`12-31`；仅精确到日才 `confirmed:"yes"`，季度/半年为 `"no"`），`timeNote` 填 `[YYYY-MM-DD 来源] 最新口径及英文原话简引`；
+10. `add_catalysts`：仅补缺失的未来关键自持里程碑（`date >= {today_str}`，最多 3 条，不得与现有条目重复）。
 
 只返回一个合法 JSON 对象：
 {{
+  "reopen_catalysts": [{{"index": 3, "confidence": "high", "date": "2027-06-30", "label": "2027 Q2", "confirmed": "no", "tier": "关键", "timeNote": "..."}}],
   "close_catalysts": [{{"index": 0, "confidence": "high", "grade": "好|中|坏", "outcome": "..."}}],
-  "update_catalysts": [{{"index": 1, "confidence": "high", "date": "2027-06-30", "label": "2027 Q2", "confirmed": "no", "timeNote": "...", "quote": "..."}}],
+  "update_catalysts": [{{"index": 1, "confidence": "high", "date": "2027-06-30", "label": "2027 Q2", "confirmed": "no", "tier": "关键", "timeNote": "...", "quote": "..."}}],
   "add_catalysts": [{{"confidence": "high", "title": "...", "short": "...", "type": "临床数据|监管|财报|临床启动|合作", "tier": "关键", "date": "2027-06-30", "label": "2027 Q2", "confirmed": "no", "timeNote": "..."}}],
   "add_views": [{{"cat": "...", "side": "公司", "src": "...", "date": "{today_str}", "eff": "...", "frame": "...", "tone": "乐观|中性|谨慎", "chg": "上调|不变|下调|首次", "diffStatus": "补充细化|口径变化|首次披露", "diffNote": "..."}}]
 }}"""
@@ -620,41 +759,90 @@ def reconcile_single_ticker(
     except Exception:
         return {"status": "retry_needed", "error": "invalid_json", "evidence_hash": ev_hash}
 
-    # 步骤 D：安全合并落库
+    # 步骤 D：安全合并落库（含硬性护栏）
     tier_a_items = []
+    for ro in (parsed.get("reopen_catalysts") or []):
+        if not (isinstance(ro, dict) and ro.get("confidence") == "high" and isinstance(ro.get("index"), int) and not isinstance(ro.get("index"), bool)):
+            continue
+        idx = ro["index"]
+        if not (0 <= idx < len(all_cats) and isinstance(all_cats[idx], dict)):
+            continue
+        cat_obj = all_cats[idx]
+        if cat_obj.get("owner") == "competitor" or _is_locked_catalyst(cat_obj) or cat_obj.get("status") != "已发生":
+            continue
+        new_dt_norm, lbl_hint = desk_bridge._normalize_catalyst_date_str(ro.get("date") or "")
+        if not new_dt_norm or new_dt_norm < today_str:
+            continue
+        ro_fields = {
+            "status": "待发生",
+            "date": new_dt_norm,
+            "label": ro.get("label") or lbl_hint or new_dt_norm,
+            "confirmed": ro.get("confirmed") or "no",
+            "timeNote": ro.get("timeNote") or "",
+        }
+        if ro.get("tier") == "关键" and not is_routine_conference_catalyst(cat_obj):
+            ro_fields["tier"] = "关键"
+        tier_a_items.append({
+            "action": "update",
+            "target": "catalysts",
+            "index": idx,
+            "fields": ro_fields,
+        })
+
     for cl in (parsed.get("close_catalysts") or []):
-        if isinstance(cl, dict) and cl.get("confidence") == "high" and isinstance(cl.get("index"), int) and not isinstance(cl.get("index"), bool):
-            tier_a_items.append({
-                "action": "update",
-                "target": "catalysts",
-                "index": cl["index"],
-                "fields": {
-                    "status": "已发生",
-                    "grade": cl.get("grade") or "",
-                    "outcome": str(cl.get("outcome") or "")[:900],
-                    "atUtc": "",
-                },
-            })
+        if not (isinstance(cl, dict) and cl.get("confidence") == "high" and isinstance(cl.get("index"), int) and not isinstance(cl.get("index"), bool)):
+            continue
+        idx = cl["index"]
+        if not (0 <= idx < len(all_cats) and isinstance(all_cats[idx], dict)):
+            continue
+        cat_obj = all_cats[idx]
+        if cat_obj.get("owner") == "competitor" or _is_locked_catalyst(cat_obj):
+            continue
+        outcome_txt = str(cl.get("outcome") or "").strip()
+        if len(outcome_txt) < 8:
+            print(f"[INFO] DeskStateAgent blocked close without evidence for {tk_up}[{idx}]")
+            continue
+        delta = _days_between_iso(today_str, cat_obj.get("date") or "")
+        max_early = 14 if cat_obj.get("confirmed") == "yes" else 60
+        if delta is not None and delta > max_early:
+            print(f"[INFO] DeskStateAgent blocked premature close of future catalyst {tk_up}[{idx}] (date={cat_obj.get('date')}, delta={delta}d)")
+            continue
+        tier_a_items.append({
+            "action": "update",
+            "target": "catalysts",
+            "index": idx,
+            "fields": {
+                "status": "已发生",
+                "grade": cl.get("grade") or "",
+                "outcome": outcome_txt[:900],
+                "atUtc": "",
+            },
+        })
+
     for up in (parsed.get("update_catalysts") or []):
         if isinstance(up, dict) and up.get("confidence") == "high" and isinstance(up.get("index"), int) and not isinstance(up.get("index"), bool):
             idx = up["index"]
+            up_fields = {
+                "date": up.get("date") or "",
+                "label": up.get("label") or "",
+                "confirmed": up.get("confirmed") or "no",
+                "timeNote": up.get("timeNote") or "",
+            }
             if 0 <= idx < len(all_cats) and isinstance(all_cats[idx], dict):
-                old_dt = str(all_cats[idx].get("date") or "")[:10]
+                cat_obj = all_cats[idx]
+                old_dt = str(cat_obj.get("date") or "")[:10]
                 new_dt_norm, _ = desk_bridge._normalize_catalyst_date_str(up.get("date") or "")
                 # 防倒退护栏：禁止把未来节点倒改回已过期的旧日期
                 if old_dt and new_dt_norm and old_dt >= today_str and new_dt_norm < today_str:
                     print(f"[INFO] DeskStateAgent blocked stale date regression for {tk_up}[{idx}]: {old_dt} -> {new_dt_norm}")
                     continue
+                if up.get("tier") == "关键" and not is_routine_conference_catalyst(cat_obj):
+                    up_fields["tier"] = "关键"
             tier_a_items.append({
                 "action": "update",
                 "target": "catalysts",
                 "index": idx,
-                "fields": {
-                    "date": up.get("date") or "",
-                    "label": up.get("label") or "",
-                    "confirmed": up.get("confirmed") or "no",
-                    "timeNote": up.get("timeNote") or "",
-                },
+                "fields": up_fields,
             })
     for vw in (parsed.get("add_views") or [])[:4]:
         if isinstance(vw, dict) and vw.get("cat") and any(vw.get(k) for k in ("eff", "args", "frame")):
@@ -664,7 +852,7 @@ def reconcile_single_ticker(
                 "fields": vw,
             })
 
-    all_changes = [f"降级常规大会: {x}" for x in demoted_notes]
+    all_changes = list(a0_changes)
     if tier_a_items:
         _, _, notes = desk_bridge.apply_tier_a_objective_items(
             tk_up,
@@ -794,7 +982,7 @@ def run_desk_state_reconciliation(
             rec["lastError"] = ""
             if res.get("changes"):
                 rec["lastChanges"] = list(res["changes"])[:5]
-                all_changes.extend(f"{tk_up}: {c}" for c in res["changes"][:3])
+                all_changes.extend(f"{tk_up}: {c}" for c in res["changes"][:5])
             ok_cnt += 1
         else:
             # 失败绝不覆盖 lastSuccessAt，保留旧值以便下一轮自动续跑
@@ -819,7 +1007,7 @@ def run_desk_state_reconciliation(
 
     print(
         f"[INFO] DeskStateAgent pass: evaluated={evaluated} ok={ok_cnt} retry={retry_cnt} "
-        f"changes={all_changes[:6]}"
+        f"changes={all_changes[:12]}"
     )
     return {
         "evaluated": evaluated,

@@ -1929,7 +1929,63 @@ def apply_tier_a_objective_items(
                 if not clean_upd:
                     remaining_items.append(item)
                     continue
+                today_iso = _today_bj()
+                today_dt = datetime.date.fromisoformat(today_iso)
+
+                # 远期催化剂防误收口护栏 & 空实证结论禁自动关闭
+                if clean_upd.get("status") == "已发生" and cat.get("status") != "已发生":
+                    raw_cat_dt = str(cat.get("date") or "")[:10]
+                    if re.match(r"^\d{4}-\d{2}-\d{2}$", raw_cat_dt):
+                        try:
+                            cat_dt = datetime.date.fromisoformat(raw_cat_dt)
+                            delta_days = (cat_dt - today_dt).days
+                            max_early_days = 14 if cat.get("confirmed") == "yes" else 60
+                            if delta_days > max_early_days:
+                                remaining_items.append(item)
+                                continue
+                        except ValueError:
+                            pass
+                    if len(str(clean_upd.get("outcome") or "").strip()) < 6:
+                        remaining_items.append(item)
+                        continue
+
                 if cat.get("status") == "已发生":
+                    # 受控重开被误收口的催化剂（仅允许未来日期 >= 今日，且严格受上方 by='本人'/'★' 保护）
+                    reopen_dt = str(clean_upd.get("date") or "")[:10]
+                    if (
+                        clean_upd.get("status") == "待发生"
+                        and re.match(r"^\d{4}-\d{2}-\d{2}$", reopen_dt)
+                        and reopen_dt >= today_iso
+                    ):
+                        changed = False
+                        for k, v in clean_upd.items():
+                            if k in ("outcome", "grade"):
+                                continue
+                            if k == "timeNote":
+                                old_note = str(cat.get("timeNote") or "").strip()
+                                new_note = str(v).strip()
+                                if new_note and new_note not in old_note:
+                                    cat["timeNote"] = (f"{old_note}；{new_note}" if old_note else new_note)[:600]
+                                    changed = True
+                            elif k == "atUtc" and v == "":
+                                if "atUtc" in cat:
+                                    cat.pop("atUtc", None)
+                                    changed = True
+                            elif cat.get(k) != v:
+                                cat[k] = v
+                                changed = True
+                        for clear_k in ("outcome", "grade"):
+                            if clear_k in cat:
+                                cat.pop(clear_k, None)
+                                changed = True
+                        if changed:
+                            dirty_fields.add("catalysts")
+                            t_lbl = str(clean_upd.get("label") or clean_upd.get("date") or "").strip()
+                            c_name = str(cat.get("short") or cat.get("title") or f"#{idx}")[:30]
+                            applied_notes.append(f"催化剂「{c_name}」已恢复为待发生（{t_lbl}）")
+                        applied_items.append(item)
+                        continue
+
                     # 已收口且已有实测结论的催化剂绝不重复覆写；仅当原 outcome 为空且本次补充了 outcome 时允许补填一次
                     if str(cat.get("outcome") or "").strip() or not clean_upd.get("outcome"):
                         applied_items.append(item)

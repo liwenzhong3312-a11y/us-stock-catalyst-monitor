@@ -1076,7 +1076,7 @@ class TestDeskStateAgent(unittest.TestCase):
     def test_diagnose_prioritizes_missing_next_catalyst_and_overdue(self):
         today = "2026-12-29"
         now_utc = datetime.datetime(2026, 12, 29, 4, 0, tzinfo=datetime.timezone.utc)
-        fresh_ok = {"lastSuccessAt": "2026-12-29T02:00:00Z", "lastStatus": "ok", "lastEvidenceHash": "h1", "agentVersion": "v2"}
+        fresh_ok = {"lastSuccessAt": "2026-12-29T02:00:00Z", "lastStatus": "ok", "lastEvidenceHash": "h1", "agentVersion": "v3"}
 
         d_missing = desk_state_agent.diagnose_ticker_state(
             "AAA", {"catalysts": [{"title": "Old", "date": "2026-10-01", "status": "已发生"}]}, {}, today, fresh_ok, now_utc=now_utc
@@ -1186,7 +1186,7 @@ class TestDeskStateAgent(unittest.TestCase):
 
     def test_reconcile_skips_llm_when_healthy_and_evidence_hash_unchanged(self):
         fake_doc = {"catalysts": [{"title": "Future Cat", "date": "2027-06-30", "status": "待发生"}], "sources": [], "expect": {"views": []}, "alerts": []}
-        state_rec = {"lastSuccessAt": "2026-12-28T00:00:00Z", "lastStatus": "ok", "lastEvidenceHash": "samehash", "agentVersion": "v2"}
+        state_rec = {"lastSuccessAt": "2026-12-28T00:00:00Z", "lastStatus": "ok", "lastEvidenceHash": "samehash", "agentVersion": "v3"}
         bundle = {"evidence_text": "Official", "primary_url": "https://x", "evidence_hash": "samehash", "source_count": 1}
         llm_mock = MagicMock()
         with patch.object(desk_state_agent, "gather_official_evidence_bundle", return_value=bundle):
@@ -1210,13 +1210,13 @@ class TestDeskStateAgent(unittest.TestCase):
             ]
         }
         pending_props = {"p1": {"sym": "KRYS", "status": "pending", "items": [{"target": "banks"}]}}
-        rec_v2_fresh = {"lastSuccessAt": "2026-12-29T04:50:00Z", "lastStatus": "ok", "agentVersion": "v2"}
+        rec_v2_fresh = {"lastSuccessAt": "2026-12-29T04:50:00Z", "lastStatus": "ok", "agentVersion": "v3"}
         d_cool = desk_state_agent.diagnose_ticker_state("KRYS", t_doc, pending_props, today, rec_v2_fresh, now_utc=now_utc)
         self.assertFalse(d_cool["needs_reconcile"])
 
-        # Version upgrade v1 -> v2 must trigger one clean refresh
-        rec_v1 = {"lastSuccessAt": "2026-12-29T04:50:00Z", "lastStatus": "ok", "agentVersion": "v1"}
-        d_upg = desk_state_agent.diagnose_ticker_state("KRYS", t_doc, pending_props, today, rec_v1, now_utc=now_utc)
+        # Version upgrade v2 -> v3 must trigger one clean refresh
+        rec_v2 = {"lastSuccessAt": "2026-12-29T04:50:00Z", "lastStatus": "ok", "agentVersion": "v2"}
+        d_upg = desk_state_agent.diagnose_ticker_state("KRYS", t_doc, pending_props, today, rec_v2, now_utc=now_utc)
         self.assertTrue(d_upg["needs_reconcile"])
 
     def test_already_closed_catalyst_never_overwritten_by_tier_a(self):
@@ -1299,6 +1299,165 @@ class TestDeskStateAgent(unittest.TestCase):
              patch.object(ctgov_watcher, "fetch_studies_for_sponsor", return_value=[]):
             desk_state_agent.gather_official_evidence_bundle("KRYS", {}, {"ticker": "KRYS", "company": "Krystal"}, today_str="2026-12-29")
         self.assertEqual(fetched_slugs, ["838932-study-result", "801122-citi-2026"])
+
+    def test_v3_diagnose_flags_missing_next_catalyst_when_only_watch_tier_remains(self):
+        today = "2026-12-29"
+        now_utc = datetime.datetime(2026, 12, 29, 5, 0, tzinfo=datetime.timezone.utc)
+        rec_fresh = {"lastSuccessAt": "2026-12-29T04:50:00Z", "lastStatus": "ok", "agentVersion": "v3"}
+        t_doc = {
+            "catalysts": [
+                {"title": "J.P. Morgan Healthcare Conference", "tier": "观察", "owner": "self", "date": "2027-01-13", "status": "待发生"},
+                {"title": "ABS-201 子宫内膜异位症 II 期启动", "tier": "观察", "owner": "self", "date": "2027-06-30", "status": "待发生"},
+                {"title": "ABS-201 完整 PoC（26 周，脱发）", "tier": "关键", "owner": "self", "date": "2026-12-15", "status": "已发生"},
+            ]
+        }
+        d = desk_state_agent.diagnose_ticker_state("ABSI", t_doc, {}, today, rec_fresh, now_utc=now_utc)
+        self.assertEqual(d["future_key_count"], 0)
+        self.assertTrue(d["missing_next_catalyst"])
+        self.assertTrue(d["needs_reconcile"])
+        self.assertEqual(d["priority"], 0)
+
+    def test_v3_blocks_premature_future_close_and_auto_heals_misclosed_future_catalyst(self):
+        today = "2026-12-29"
+        fake_doc = {
+            "catalysts": [
+                {"title": "ABS-201 完整 PoC（26 周，脱发）", "date": "2027-03-31", "status": "待发生", "confirmed": "no"},
+                {"title": "ABS-201 13 周中期", "date": "2026-12-31", "status": "待发生", "confirmed": "no"},
+                {"title": "无实证年底节点", "date": "2026-12-31", "status": "待发生", "confirmed": "no"},
+            ],
+            "sources": [], "expect": {"views": []}, "finance": {"quarters": []}, "alerts": [],
+        }
+        items = [
+            {"action": "update", "target": "catalysts", "index": 0, "fields": {"status": "已发生", "outcome": "误把远期 26 周当已发生关闭"}},
+            {"action": "update", "target": "catalysts", "index": 1, "fields": {"status": "已发生", "outcome": "300mg 非毳毛 +29.1 hairs/cm2"}},
+            {"action": "update", "target": "catalysts", "index": 2, "fields": {"status": "已发生", "outcome": ""}},
+        ]
+        with patch.object(desk_bridge, "_today_bj", return_value=today), \
+             patch.object(desk_bridge, "is_enabled", return_value=True), \
+             patch.object(desk_bridge, "get_doc_with_meta", side_effect=lambda c, k, timeout=8: (json.loads(json.dumps(fake_doc)), "t1")), \
+             patch.object(desk_bridge, "patch_doc") as mock_patch:
+            applied, rem, notes = desk_bridge.apply_tier_a_objective_items("ABSI", items, is_official_source=True)
+            self.assertEqual(len(applied), 1)
+            self.assertEqual([x["index"] for x in rem], [0, 2])
+            saved = mock_patch.call_args[0][2]
+            self.assertEqual(saved["catalysts"][0]["status"], "待发生")
+            self.assertEqual(saved["catalysts"][1]["status"], "已发生")
+            self.assertEqual(saved["catalysts"][2]["status"], "待发生")
+
+        # Test 0-Token self-heal of misclosed future catalysts (protect locked ★ / by='本人')
+        heal_store = {
+            "ABSI": {
+                "catalysts": [
+                    {"title": "远期误关节点", "short": "远期误关", "owner": "self", "date": "2027-03-31", "status": "已发生", "outcome": "误关", "grade": "好"},
+                    {"title": "★ 本人锁定节点", "owner": "self", "date": "2027-06-30", "status": "已发生", "outcome": "保留"},
+                    {"title": "本人标记节点", "owner": "self", "by": "本人", "date": "2027-06-30", "status": "已发生", "outcome": "保留"},
+                ],
+                "alerts": [],
+            }
+        }
+        with patch.object(desk_bridge, "get_doc_with_meta", side_effect=lambda c, k, timeout=8: (json.loads(json.dumps(heal_store[k])), "t1")), \
+             patch.object(desk_bridge, "patch_doc", side_effect=lambda c, k, d, **kw: heal_store[k].update(d) or 200):
+            healed = desk_state_agent._heal_misclosed_future_catalysts("ABSI", today)
+        self.assertEqual(len(healed), 1)
+        self.assertEqual(heal_store["ABSI"]["catalysts"][0]["status"], "待发生")
+        self.assertNotIn("outcome", heal_store["ABSI"]["catalysts"][0])
+        self.assertNotIn("grade", heal_store["ABSI"]["catalysts"][0])
+        self.assertEqual(heal_store["ABSI"]["catalysts"][1]["status"], "已发生")
+        self.assertEqual(heal_store["ABSI"]["catalysts"][2]["status"], "已发生")
+        self.assertIn("已自动修复", heal_store["ABSI"]["alerts"][0]["title"])
+
+    def test_v3_reopen_misclosed_catalyst_restores_title_and_reconnects_expect_reads(self):
+        today = "2026-12-29"
+        store = {
+            "ABSI": {
+                "name": "Absci",
+                "catalysts": [
+                    {"title": "ABS-201 HEADLINE 13 周中期数据（脱发）", "short": "13 周中期", "tier": "关键", "owner": "self", "date": "2026-12-15", "status": "已发生", "outcome": "Day 176 +29.1"},
+                    {"title": "ABS-201 完整 PoC（26 周，脱发）", "short": "26 周完整 PoC", "tier": "观察", "owner": "self", "date": "2026-12-15", "label": "2026-12-15", "status": "已发生", "outcome": "误把13周当26周关掉", "grade": "好", "timeNote": "9/16 MS大会"},
+                ],
+                "sources": [],
+                "expect": {
+                    "views": [],
+                    "reads": [{"cat": "ABS-201 完整 PoC（26 周，脱发）", "short": "26 周完整 PoC"}],
+                },
+                "alerts": [],
+            }
+        }
+        bundle = {"evidence_text": "Official 12/15 call: full 26-week results are expected in Q2 2027.", "primary_url": "https://stockanalysis.com/absi", "evidence_hash": "reopen1", "source_count": 1}
+
+        def fake_llm(keys, prompt, **kw):
+            self.assertIn("reopen_catalysts", prompt)
+            self.assertIn("ABS-201 完整 PoC（26 周，脱发）", prompt)
+            return json.dumps({
+                "reopen_catalysts": [
+                    {
+                        "index": 1,
+                        "confidence": "high",
+                        "date": "2027-06-30",
+                        "label": "2027 Q2",
+                        "confirmed": "no",
+                        "tier": "关键",
+                        "timeNote": "[2026-12-15 Study result] full 26-week results are expected in Q2 2027",
+                    }
+                ],
+                "close_catalysts": [],
+                "update_catalysts": [],
+                "add_catalysts": [],
+                "add_views": [],
+            }), "gemini-3-flash-preview"
+
+        with patch.object(desk_bridge, "_today_bj", return_value=today), \
+             patch.object(desk_bridge, "is_enabled", return_value=True), \
+             patch.object(desk_bridge, "get_doc_with_meta", side_effect=lambda c, k, timeout=8: (json.loads(json.dumps(store[k])), "t1")), \
+             patch.object(desk_bridge, "patch_doc", side_effect=lambda c, k, d, **kw: store[k].update(d) or 200), \
+             patch.object(desk_state_agent, "gather_official_evidence_bundle", return_value=bundle):
+            res = desk_state_agent.reconcile_single_ticker(
+                "ABSI", store["ABSI"], "t1", {"ticker": "ABSI"}, {}, {}, ["k1"], fake_llm, today_str=today
+            )
+        self.assertEqual(res["status"], "ok")
+        cat = store["ABSI"]["catalysts"][1]
+        self.assertEqual(cat["title"], "ABS-201 完整 PoC（26 周，脱发）")
+        self.assertEqual(cat["status"], "待发生")
+        self.assertEqual(cat["tier"], "关键")
+        self.assertEqual(cat["date"], "2027-06-30")
+        self.assertEqual(cat["label"], "2027 Q2")
+        self.assertNotIn("outcome", cat)
+        self.assertNotIn("grade", cat)
+        self.assertIn("9/16 MS大会", cat["timeNote"])
+        self.assertIn("2026-12-15 Study result", cat["timeNote"])
+
+    def test_v3_blocks_short_outcome_close_and_routine_conf_tier_promotion(self):
+        today = "2026-12-29"
+        store = {
+            "ABSI": {
+                "catalysts": [
+                    {"title": "西班牙医保", "owner": "self", "date": "2026-12-31", "status": "待发生", "tier": "观察"},
+                    {"title": "J.P. Morgan Healthcare Conference", "owner": "self", "date": "2027-01-13", "status": "待发生", "tier": "观察"},
+                ],
+                "sources": [], "expect": {"views": []}, "alerts": [],
+            }
+        }
+        bundle = {"evidence_text": "Official", "primary_url": "https://x", "evidence_hash": "g1", "source_count": 1}
+
+        def fake_llm(keys, prompt, **kw):
+            return json.dumps({
+                "reopen_catalysts": [],
+                "close_catalysts": [{"index": 0, "confidence": "high", "grade": "好", "outcome": "已落地"}],
+                "update_catalysts": [{"index": 1, "confidence": "high", "date": "2027-01-13", "label": "2027-01-13", "tier": "关键", "timeNote": "JPM"}],
+                "add_catalysts": [],
+                "add_views": [],
+            }), "gemini-3-flash-preview"
+
+        with patch.object(desk_bridge, "_today_bj", return_value=today), \
+             patch.object(desk_bridge, "is_enabled", return_value=True), \
+             patch.object(desk_bridge, "get_doc_with_meta", side_effect=lambda c, k, timeout=8: (json.loads(json.dumps(store[k])), "t1")), \
+             patch.object(desk_bridge, "patch_doc", side_effect=lambda c, k, d, **kw: store[k].update(d) or 200), \
+             patch.object(desk_state_agent, "gather_official_evidence_bundle", return_value=bundle):
+            desk_state_agent.reconcile_single_ticker(
+                "ABSI", store["ABSI"], "t1", {"ticker": "ABSI"}, {}, {}, ["k1"], fake_llm, today_str=today
+            )
+        self.assertEqual(store["ABSI"]["catalysts"][0]["status"], "待发生")
+        self.assertEqual(store["ABSI"]["catalysts"][1]["tier"], "观察")
 
 
 if __name__ == "__main__":
